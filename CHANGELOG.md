@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Jan Havelka, info@thymos.cz.
 - Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
 
+### Fixed
+
+- Stop recompiling the Arduino framework on every PlatformIO build.
+  `generate_version.py` now also runs as a `post:` script and adds the build
+  time and commit to project sources only. Without the `post:` entry it warns
+  and keeps the old global defines.
+
 ## [4.2.0] - 2026-09-12
 
 ### Added
