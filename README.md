@@ -35,7 +35,12 @@ immutable release or commit.
 
 ### Manual
 
-Copy `include/MB85RC/` and `src/` into your project.
+Take `include/MB85RC/`, `src/` and `LICENSE` from the same revision.
+Record its commit and any local changes so the snapshot can be refreshed.
+For a driver fault such as incorrect reporting after a partial write,
+keep the reproducer and fix in this library. Update each pinned or copied
+consumer and replay the fault through its I2C callbacks. The application
+still decides how to recover its settings after an interrupted write.
 
 ### ESP-IDF Component
 
