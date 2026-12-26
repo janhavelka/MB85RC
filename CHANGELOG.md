@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fail HIL steps when a blocking serial read returns the prompt after the
+  response deadline. Keep the late response in the transcript and stop sending
+  commands.
 - Preserve the address, callbacks and other settings when passing the driver's
   own `getConfig()` reference to `bind()` or `begin()`.
 - Stop recompiling the Arduino framework on every PlatformIO build.

@@ -507,8 +507,12 @@ Device ID. Explicit `MB85RC16V` configuration enables CLI memory diagnostics,
 but that part needs a dedicated/manual plan without `id`/`idraw`;
 `--require-variant` checks identity and does not change the plan.
 
-HIL checks response completeness, memory byte counts, restoration results, and
-driver health. Native ESP-IDF's unescaped `text` output is excluded from
+HIL checks response timing and completeness, memory byte counts, restoration
+results and driver health. The response budget starts after each command write.
+The host must receive the complete prompt by the deadline for that step.
+A late prompt fails the run and stops further commands.
+
+Native ESP-IDF's unescaped `text` output is excluded from
 automatic byte validation; hexadecimal reads and CRC remain covered. Keep full
 transcripts and result excerpts private because they can contain original FRAM
 contents. The release checklist describes collection integrity, strict gates,

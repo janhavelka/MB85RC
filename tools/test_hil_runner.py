@@ -1,10 +1,20 @@
 """Device-free framing and payload gates for the maintained HIL collector."""
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 import hil_runner as runner
+
+
+HEALTHY_SNAPSHOT = (
+    '=== Driver Health ===\nState: READY\nOnline: yes\nTotal success: 10\n'
+    'Total failures: 0\nConsecutive failures: 0\nSuccess rate: 100.0%\n'
+    'Last OK: 2 ms ago (at 45 ms)\nLast error: never\n> '
+)
+
 
 class Clock:
     def __init__(self):self.now=0.
@@ -12,17 +22,43 @@ class Clock:
     def sleep(self,seconds):self.now+=seconds
 
 class Port:
-    def __init__(self,chunks,clock,short=False):self.chunks=list(chunks);self.clock=clock;self.writes=[];self.short=short
+    def __init__(self, chunks, clock, short=False):
+        self.chunks = list(chunks)
+        self.clock = clock
+        self.writes = []
+        self.short = short
+        self.timeout = .05
+        self.write_delay = 0
+        self.query_delay = 0
+        self.read_delays = iter(())
+        self.read_timeouts = []
+        self.overshoot = False
+        self.is_open = False
+
     @property
-    def in_waiting(self):return len(self.chunks[0]) if self.chunks and not isinstance(self.chunks[0],Exception) else 0
-    def read(self,_):
-        self.clock.sleep(.01)
+    def in_waiting(self):
+        self.clock.sleep(self.query_delay)
+        return len(self.chunks[0]) if self.chunks and not isinstance(self.chunks[0], Exception) else 0
+
+    def read(self, _):
+        self.read_timeouts.append(self.timeout)
+        delay = next(self.read_delays, .01)
+        if not self.overshoot and delay > self.timeout:
+            self.clock.sleep(self.timeout)
+            return b''
+        self.clock.sleep(delay)
         if self.chunks:
-            data=self.chunks.pop(0)
-            if isinstance(data,Exception):raise data
+            data = self.chunks.pop(0)
+            if isinstance(data, Exception):
+                raise data
             return data
         return b''
-    def write(self,data):self.writes.append(data);return len(data)-1 if self.short else len(data)
+
+    def write(self, data):
+        self.writes.append(data)
+        self.clock.sleep(self.write_delay)
+        return len(data) - 1 if self.short else len(data)
+
     def flush(self):raise AssertionError('Unbounded serial.flush must never run')
 
 def session(folder,chunks,clock,short=False):
@@ -31,6 +67,143 @@ def session(folder,chunks,clock,short=False):
     obj.reconnect_count=0;obj.framing_sync_count=0;obj.framing_lost=False
     obj.serial_mod=SimpleNamespace(SerialException=OSError);obj.ser=Port(chunks,clock,short)
     return obj
+
+class DeadlineTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.clock = Clock()
+        clock_patch = patch.object(runner, 'time', self.clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        self.obj = session(folder.name, [b'Status: OK\n', b'>', b' '], self.clock)
+        self.port = self.obj.ser
+        self.probe = next(step for step in runner.make_functional_steps('arduino', 1, False)
+                          if step.test_id == 'HIL-009')
+
+    def check_probe(self, last_delay, detected, on_time):
+        self.port.read_delays = iter([.04, .04, last_delay])
+        capture = self.obj.command(self.probe.command)
+        self.assertEqual(capture.prompt_detected, detected)
+        self.assertEqual(capture.completed_within_deadline, on_time)
+        result = runner.classify(self.probe, capture.output, capture.elapsed_s,
+                                 prompt_detected=capture.prompt_detected,
+                                 completed_within_deadline=capture.completed_within_deadline)
+        self.assertEqual(result.status, 'PASS' if on_time else 'FAIL')
+        self.assertEqual(self.obj.framing_lost, not on_time)
+        self.assertEqual(self.port.timeout, .05)
+        self.assertEqual(len(self.port.read_timeouts), 3)
+        self.assertEqual(self.port.read_timeouts[:2], [.05, .05])
+        self.assertAlmostEqual(self.port.read_timeouts[2], .02)
+        self.assertEqual(self.obj.transcript_path.read_text().count(capture.output), 1)
+        if not on_time:
+            with self.assertRaises(RuntimeError):
+                self.obj.command('drv')
+            self.assertEqual(self.port.writes, [b'probe\n'])
+        return result
+
+    def test_on_time_prompt(self):
+        self.check_probe(.01, True, True)
+
+    def test_prompt_at_deadline(self):
+        result = self.check_probe(.02, True, True)
+        self.assertEqual(result.elapsed_s, .1)
+
+    def test_late_prompt_is_detected_but_fails_deadline(self):
+        self.port.overshoot = True
+        result = self.check_probe(.04, True, False)
+        self.assertEqual(result.elapsed_s, .12)
+        self.assertIn('deadline', result.notes)
+
+    def test_missing_space_stops_at_deadline(self):
+        self.port.chunks.pop()
+        self.check_probe(.04, False, False)
+        self.assertEqual(self.clock.now, .1)
+
+    def test_write_is_outside_response_budget(self):
+        self.port.write_delay = .04
+        result = self.check_probe(.01, True, True)
+        self.assertAlmostEqual(result.elapsed_s, .13)
+
+    def test_slow_transcript_after_final_read(self):
+        original_open = Path.open
+
+        def slow_open(path, *args, **kwargs):
+            if not self.port.chunks and self.clock.now < .1:
+                self.clock.sleep(.04)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', slow_open):
+            result = self.check_probe(.01, True, True)
+        self.assertGreater(result.elapsed_s, .1)
+
+    def test_read_error_restores_shortened_timeout(self):
+        self.port.chunks[-1] = OSError('synthetic disconnect')
+        self.check_probe(.01, False, False)
+        self.assertIn('synthetic disconnect', self.obj.transcript_path.read_text())
+
+    def test_no_read_if_query_consumes_remaining_step_budget(self):
+        step = replace(self.probe, timeout_s=.025)
+        self.port.query_delay = .025
+        results = runner.run_steps(self.obj, [step], .1, runner.Observations())
+        self.assertEqual(results[0].status, 'FAIL')
+        self.assertEqual(self.port.read_timeouts, [])
+
+    def test_ambiguous_prompt_and_reset_stop_commands(self):
+        for data in (b'Status: OK\n> \n> ', b'ESP-ROM: reset\nStatus: OK\n> '):
+            with self.subTest(data=data):
+                self.obj.framing_lost = False
+                self.port.chunks = [data]
+                capture = self.obj.command('probe')
+                self.assertFalse(capture.prompt_detected)
+                self.assertFalse(capture.completed_within_deadline)
+                self.assertTrue(self.obj.framing_lost)
+
+    def run_plan(self, before_late_response):
+        # Restrict the real plans to a probe per phase. Keep final diagnostics.
+        self.port.chunks[:0] = before_late_response
+        self.port.read_delays = iter([0] * len(before_late_response) + [.04, .04, .04])
+        self.port.overshoot = True
+        self.obj.framing_lost = True
+        soak_probe = next(s for s in runner.make_soak_steps('arduino', 1) if s.command == 'probe')
+        transcript = self.obj.transcript_path
+        report = transcript.with_suffix('.json')
+        with (patch.object(runner, 'SerialSession', return_value=self.obj),
+              patch.object(runner, 'make_functional_steps', return_value=[self.probe]),
+              patch.object(runner, 'make_soak_steps', return_value=[soak_probe]),
+              patch('builtins.print')):
+            rc = runner.main(['--port', 'fake', '--timeout-s', '.1', '--boot-settle-s', '0',
+                              '--soak-duration-s', '.1', '--transcript-path', str(transcript),
+                              '--json-path', str(report), '--markdown-path', str(report.with_suffix('.md'))])
+        return rc, json.loads(report.read_text()) if report.exists() else None
+
+    def test_late_boot_prompt_sends_nothing(self):
+        rc, _ = self.run_plan([])
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.port.writes, [])
+
+    def test_late_functional_prompt_skips_soak_and_final(self):
+        rc, report = self.run_plan([b'> '])
+        self.assertEqual(rc, 1)
+        self.assertIn('deadline', report['functional_results'][0]['notes'])
+        self.assertEqual(report['soak_results'], [])
+        self.assertEqual(self.port.writes, [b'probe\n'])
+
+    def test_late_soak_prompt_skips_final(self):
+        rc, report = self.run_plan([b'> ', b'Status: OK\n> '])
+        self.assertEqual(rc, 1)
+        self.assertIn('deadline', report['soak_results'][0]['notes'])
+        self.assertEqual(report['soak_summary']['status'], 'FAIL')
+        self.assertEqual(self.port.writes, [b'probe\n', b'probe\n'])
+
+    def test_framed_payload_failure_still_allows_final_diagnostics(self):
+        rc, report = self.run_plan([b'> ', b'unexpected payload\n> ', HEALTHY_SNAPSHOT.encode(),
+                                    b'heap: free=30000 min_free=12000 largest=22000\n> '])
+        self.assertEqual(rc, 1)
+        self.assertEqual([r['status'] for r in report['functional_results']], ['FAIL', 'PASS', 'PASS'])
+        self.assertEqual(report['soak_results'], [])
+        self.assertEqual(self.port.writes, [b'probe\n', b'drv\n', b'heap\n'])
+
 
 class RunnerTests(unittest.TestCase):
     def test_memory_header_and_prompt_do_not_prove_payload(self):
@@ -63,9 +236,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(runner.classify(step,good.replace(missing,''),.01).status,'FAIL',command)
 
     def test_health_requires_complete_current_snapshot(self):
-        healthy=('=== Driver Health ===\nState: READY\nOnline: yes\nTotal success: 10\n'
-                 'Total failures: 0\nConsecutive failures: 0\nSuccess rate: 100.0%\n'
-                 'Last OK: 2 ms ago (at 45 ms)\nLast error: never\n> ')
+        healthy = HEALTHY_SNAPSHOT
         self.assertEqual(runner.classify(runner.CommandStep('x','health','drv'),healthy,.01).status,'PASS')
         for old,new in [('Total failures: 0\n',''),('READY','OFFLINE'),('Consecutive failures: 0','Consecutive failures: 1')]:
             self.assertEqual(runner.classify(runner.CommandStep('x','health','drv'),healthy.replace(old,new),.01).status,'FAIL')

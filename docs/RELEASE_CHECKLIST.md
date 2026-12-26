@@ -84,8 +84,11 @@ record the rationale for board-specific changes.
 The collector retains serial bytes as they arrive and validates complete memory
 payloads, diagnostic counters, restore results, and unique health snapshots.
 Each command sequence stops at its first failed result. A functional failure
-skips soak; final diagnostics may still run if prompt framing remains intact.
-Missing framing, a short command write, or a serial failure stops further
+skips soak. Final diagnostics may still run after a payload failure with a
+valid, timely prompt. The response budget (`--timeout-s` or the step override)
+runs from the end of the command write through the read returning the complete
+prompt. Total `elapsed_s` also includes the write and host processing.
+Late or missing prompts, a short write or a serial failure stop further
 commands without automatic resynchronization or reconnect during collection.
 Native-IDF binary scratch is checked through hexadecimal reads and CRC; the
 plan omits ASCII text/string commands whose output could imitate CLI framing.
