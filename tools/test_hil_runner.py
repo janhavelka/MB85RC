@@ -142,6 +142,43 @@ class DeadlineTests(unittest.TestCase):
         self.check_probe(.01, False, False)
         self.assertIn('synthetic disconnect', self.obj.transcript_path.read_text())
 
+    def test_timeout_restore_failure_retains_complete_response_and_stops(self):
+        class RestoreErrorPort(Port):
+            @property
+            def timeout(self):
+                return self._timeout
+
+            @timeout.setter
+            def timeout(self, value):
+                if value == .05 and hasattr(self, '_timeout'):
+                    raise OSError('timeout restore failed')
+                self._timeout = value
+
+        payload = 'Status: OK\n> '
+        port = self.obj.ser = RestoreErrorPort([payload.encode()], self.clock)
+        capture = self.obj.command('probe', .04)
+        self.assertEqual(port.read_timeouts, [.04])
+        self.assertEqual(capture.output, payload)
+        transcript = self.obj.transcript_path.read_text()
+        self.assertEqual(transcript.count(payload), 1)
+        self.assertIn('HOST SERIAL READ ERROR', transcript)
+        self.assertIn('timeout restore failed', transcript)
+        self.assertFalse(capture.prompt_detected)
+        self.assertFalse(capture.completed_within_deadline)
+        self.assertTrue(self.obj.framing_lost)
+        with self.assertRaises(RuntimeError):
+            self.obj.command('drv')
+        self.assertEqual(port.writes, [b'probe\n'])
+
+    def test_transcript_failure_restores_timeout_without_reporting_serial_error(self):
+        with (patch.object(self.obj, 'append_transcript') as log,
+              patch.object(Path, 'open', side_effect=OSError('transcript unavailable'))):
+            with self.assertRaisesRegex(OSError, 'transcript unavailable'):
+                self.obj.command('probe', .04)
+        self.assertEqual(self.port.read_timeouts, [.04])
+        self.assertEqual(self.port.timeout, .05)
+        log.assert_called_once_with('COMMAND probe', '')
+
     def test_no_read_if_query_consumes_remaining_step_budget(self):
         step = replace(self.probe, timeout_s=.025)
         self.port.query_delay = .025

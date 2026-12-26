@@ -827,59 +827,61 @@ class SerialSession:
             if not text.endswith("\n"):
                 fh.write("\n")
 
-    def _read_chunk(self, deadline: float) -> tuple[bytes, float]:
-        """Bound one serial read and sample completion before any processing."""
-        count = self.ser.in_waiting or 1
-        original_timeout = self.ser.timeout
-        now = time.monotonic()
-        remaining = deadline - now
-        if remaining <= 0:
-            return b"", now
-        shorten = original_timeout is None or remaining < original_timeout
-        try:
-            if shorten:
-                self.ser.timeout = remaining
-                now = time.monotonic()
-                if now >= deadline:
-                    return b"", now
-            data = self.ser.read(count)
-            return data, time.monotonic()
-        finally:
-            if shorten:
-                self.ser.timeout = original_timeout
-
     def read_until_prompt(self, timeout_s: float | None = None) -> tuple[str, bool, bool]:
         """Return received text, prompt validity and timely completion."""
         timeout = self.timeout_s if timeout_s is None else timeout_s
         deadline = time.monotonic() + timeout
         chunks: list[str] = []
         size = 0
-        while time.monotonic() < deadline:
-            try:
-                data, received_at = self._read_chunk(deadline)
-            except (self.serial_mod.SerialException, OSError) as exc:
-                self.append_transcript("HOST SERIAL READ ERROR", str(exc))
-                break
-            if not data:
-                continue
-            text = data.decode("utf-8", errors="replace")
-            # Persist every received chunk before inspecting completion.
-            with self.transcript_path.open("a", encoding="utf-8") as stream:
-                stream.write(text)
-                stream.flush()
-            chunks.append(text)
-            size += len(data)
-            clean = normalize_output("".join(chunks))
-            if size > 2_000_000:
-                break
-            if re.search(r"(?:^|\n)> \Z", clean):
-                detected = len(PROMPT_RE.findall(clean)) == 1
-                complete = detected and received_at <= deadline
-                # Retain late prompts as evidence, but forbid further commands.
-                self.framing_lost = not complete
-                return "".join(chunks), detected, complete
-        self.framing_lost = True
-        return "".join(chunks), False, False
+        detected = complete = False
+        original_timeout = None
+        shortened = False
+        try:
+            while time.monotonic() < deadline:
+                try:
+                    count = self.ser.in_waiting or 1
+                    if not shortened:
+                        original_timeout = self.ser.timeout
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if original_timeout is None or remaining < original_timeout:
+                        shortened = True
+                        self.ser.timeout = remaining
+                        if time.monotonic() >= deadline:
+                            break
+                    data = self.ser.read(count)
+                    received_at = time.monotonic()
+                except (self.serial_mod.SerialException, OSError) as exc:
+                    self.append_transcript("HOST SERIAL READ ERROR", str(exc))
+                    break
+                if not data:
+                    continue
+                text = data.decode("utf-8", errors="replace")
+                # Persist every received chunk before inspecting completion.
+                with self.transcript_path.open("a", encoding="utf-8") as stream:
+                    stream.write(text)
+                    stream.flush()
+                chunks.append(text)
+                size += len(data)
+                clean = normalize_output("".join(chunks))
+                if size > 2_000_000:
+                    break
+                if re.search(r"(?:^|\n)> \Z", clean):
+                    detected = len(PROMPT_RE.findall(clean)) == 1
+                    complete = detected and received_at <= deadline
+                    break
+        finally:
+            # A failed restore invalidates the response but must not erase it.
+            if shortened:
+                try:
+                    self.ser.timeout = original_timeout
+                except (self.serial_mod.SerialException, OSError) as exc:
+                    self.append_transcript("HOST SERIAL READ ERROR", str(exc))
+                    detected = complete = False
+
+        self.framing_lost = not complete
+        return "".join(chunks), detected, complete
 
     def wait_for_prompt(self, boot_settle_s: float, timeout_s: float) -> str:
         self.append_transcript("BOOT", "")
