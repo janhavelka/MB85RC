@@ -53,10 +53,6 @@ def strip_comments(text: str) -> str:
     return LINE_COMMENT_RE.sub("", text)
 
 
-def strip_non_code(text: str) -> str:
-    return STRING_RE.sub('""', strip_comments(text))
-
-
 def collect_sources() -> list[pathlib.Path]:
     files: list[pathlib.Path] = []
     for dirname in SCAN_DIRS:
@@ -78,7 +74,7 @@ def main() -> int:
         rel = path.relative_to(ROOT).as_posix()
         raw = path.read_text(encoding="utf-8", errors="replace")
         commentless = strip_comments(raw)
-        code = strip_non_code(raw)
+        code = STRING_RE.sub('""', commentless)
 
         call_counts: dict[str, int] = {}
         for call_name, pattern in FORBIDDEN_CALLS.items():

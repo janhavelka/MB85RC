@@ -63,7 +63,7 @@ class Port:
 
 def session(folder,chunks,clock,short=False):
     obj=runner.SerialSession.__new__(runner.SerialSession)
-    obj.timeout_s=.1;obj.idle_timeout_s=.02;obj.transcript_path=Path(folder)/'private.log';obj.verbose=False
+    obj.timeout_s=.1;obj.transcript_path=Path(folder)/'private.log';obj.verbose=False
     obj.reconnect_count=0;obj.framing_sync_count=0;obj.framing_lost=False
     obj.serial_mod=SimpleNamespace(SerialException=OSError);obj.ser=Port(chunks,clock,short)
     return obj
@@ -224,7 +224,7 @@ class DeadlineTests(unittest.TestCase):
                 self.assertFalse(capture.completed_within_deadline)
                 self.assertTrue(self.obj.framing_lost)
 
-    def run_plan(self, before_late_response):
+    def run_plan(self, before_late_response, *extra_args):
         # Restrict the real plans to a probe per phase. Keep final diagnostics.
         self.port.chunks[:0] = before_late_response
         self.port.read_delays = iter([0] * len(before_late_response) + [.04, .04, .04])
@@ -239,7 +239,8 @@ class DeadlineTests(unittest.TestCase):
               patch('builtins.print')):
             rc = runner.main(['--port', 'fake', '--timeout-s', '.1', '--boot-settle-s', '0',
                               '--soak-duration-s', '.1', '--transcript-path', str(transcript),
-                              '--json-path', str(report), '--markdown-path', str(report.with_suffix('.md'))])
+                              '--json-path', str(report), '--markdown-path', str(report.with_suffix('.md')),
+                              *extra_args])
         return rc, json.loads(report.read_text()) if report.exists() else None
 
     def test_late_boot_prompt_sends_nothing(self):
@@ -255,11 +256,27 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(self.port.writes, [b'probe\n'])
 
     def test_late_soak_prompt_skips_final(self):
-        rc, report = self.run_plan([b'> ', b'Status: OK\n> '])
+        rc, report = self.run_plan([b'> ', b'Status: OK\n> '], '--idle-timeout-s', '.001')
         self.assertEqual(rc, 1)
+        self.assertEqual(report['idle_timeout_s'], .001)
         self.assertIn('deadline', report['soak_results'][0]['notes'])
         self.assertEqual(report['soak_summary']['status'], 'FAIL')
         self.assertEqual(self.port.writes, [b'probe\n', b'probe\n'])
+
+    def test_soak_stops_after_first_failed_payload_even_with_higher_limit(self):
+        rc, report = self.run_plan(
+            [b'> ', b'Status: OK\n> ', b'unexpected payload\n> ', HEALTHY_SNAPSHOT.encode(),
+             b'heap: free=30000 min_free=12000 largest=22000\n> '],
+            '--strict', '--soak-max-consecutive-failures', '5', '--soak-pacing-s', '0')
+        self.assertEqual(rc, 1)
+        self.assertEqual(report['strict_gate'], 'FAIL')
+        self.assertIn('soak FAIL count is 1', report['strict_failures'])
+        summary = report['soak_summary']
+        self.assertEqual(summary['status'], 'FAIL')
+        self.assertEqual(summary['fail_count'], 1)
+        self.assertEqual(summary['consecutive_failure_bursts'], 1)
+        self.assertEqual(summary['worst_consecutive_failures'], 1)
+        self.assertEqual(self.port.writes, [b'probe\n', b'probe\n', b'drv\n', b'heap\n'])
 
     def test_late_final_driver_prompt_skips_heap(self):
         self.port.chunks[0] = HEALTHY_SNAPSHOT.removesuffix('> ').encode()

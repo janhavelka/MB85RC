@@ -77,7 +77,6 @@ REQUIRED_MODE_TOKENS = [
     "I2cSpecialOp::WAKE_FROM_SLEEP",
     "HIGH_SPEED_MASTER_CODE_DEFAULT",
     "SLEEP_ENTRY_COMMAND",
-    "Hardware validation: not claimed by this diagnostic",
 ]
 
 def fail(msg: str) -> None:

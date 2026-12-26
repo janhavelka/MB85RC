@@ -274,10 +274,9 @@ def payload_failure_reason(step: CommandStep, clean: str) -> str | None:
         return None if expected and all(has(pattern) for pattern in expected) else "incomplete diagnostic result"
     if name in ("stress", "stress_mix", "randbench"):
         count = int(args[1], 0)
-        prefix = {"stress": "stress", "stress_mix": "stress_mix", "randbench": "randbench"}[name]
-        ratio = exactly(r"^" + prefix + r"_ok=(\d+)/(\d+)\b.*$")
+        ratio = exactly(r"^" + name + r"_ok=(\d+)/(\d+)\b.*$")
         if ratio:
-            valid = int(ratio[1]) == int(ratio[2]) == count and has(r"^" + prefix + r" restore: OK\b")
+            valid = int(ratio[1]) == int(ratio[2]) == count and has(r"^" + name + r" restore: OK\b")
             if name == "randbench": valid = valid and has(r"\bfinal_match=yes\b")
             return None if valid else "incomplete operation count or unproven restoration"
         if name == "stress":
@@ -534,11 +533,9 @@ def profile_command(profile: str, base: str) -> str:
         "typed_demo",
     }:
         return base + "!"
-    if profile == "idf" and (base.startswith("randbench ") or base.startswith("stress ")):
+    if profile == "idf" and base.startswith(("randbench ", "stress ", "stress_mix ")):
         head, tail = base.split(" ", 1)
         return f"{head}! {tail}"
-    if profile == "idf" and (base.startswith("stress_mix ")):
-        return "stress_mix! " + base.split(" ", 1)[1]
     return base
 
 
@@ -548,18 +545,12 @@ def make_functional_steps(profile: str, sample_count: int, include_stress: bool)
 
     if profile == "arduino":
         hs_enter_expected = (("High-speed mode:", "Status: UNSUPPORTED"),)
-        hs_enter_fail_tokens = DEFAULT_FAIL_TOKENS
-        hs_enter_fail_patterns = DEFAULT_FAIL_PATTERNS
-        hs_enter_allowed_statuses = ("UNSUPPORTED",)
         hs_enter_exclusive = (("Status: OK", "Status: UNSUPPORTED"),)
     else:
         hs_enter_expected = (
             ("High-speed mode:", "Support: yes", "hs enter: OK"),
             ("High-speed mode:", "Support: no", "hs enter: UNSUPPORTED"),
         )
-        hs_enter_fail_tokens = DEFAULT_FAIL_TOKENS
-        hs_enter_fail_patterns = DEFAULT_FAIL_PATTERNS
-        hs_enter_allowed_statuses = ("UNSUPPORTED",)
         hs_enter_exclusive = (
             ("Support: yes", "Support: no"),
             ("hs enter: OK", "hs enter: UNSUPPORTED"),
@@ -598,9 +589,7 @@ def make_functional_steps(profile: str, sample_count: int, include_stress: bool)
                     expected_all=("High-speed mode:", "Support:")),
         CommandStep("HIL-015", "modes", "hs enter",
                     expected_any=hs_enter_expected,
-                    fail_tokens=hs_enter_fail_tokens,
-                    fail_patterns=hs_enter_fail_patterns,
-                    allowed_failure_statuses=hs_enter_allowed_statuses,
+                    allowed_failure_statuses=("UNSUPPORTED",),
                     exclusive_pairs=hs_enter_exclusive),
         CommandStep("HIL-015A", "modes", "hs exit",
                     expected_any=(("High-speed mode:", "Status: UNSUPPORTED"),)
@@ -741,7 +730,6 @@ class SerialSession:
         port: str,
         baud: int,
         timeout_s: float,
-        idle_timeout_s: float,
         transcript_path: Path,
         verbose: bool,
     ) -> None:
@@ -751,7 +739,6 @@ class SerialSession:
         self.port = port
         self.baud = baud
         self.timeout_s = timeout_s
-        self.idle_timeout_s = idle_timeout_s
         self.transcript_path = transcript_path
         self.verbose = verbose
         self.reconnect_count = 0
@@ -784,17 +771,12 @@ class SerialSession:
         ser.open()
         return ser
 
-    def _reopen_until(self, deadline: float, *, count_reconnect: bool) -> None:
-        try:
-            self.close()
-        except (self.serial_mod.SerialException, OSError):
-            pass
+    def _reopen_until(self, deadline: float) -> None:
+        self.close()
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             try:
                 self.ser = self._open_serial()
-                if count_reconnect:
-                    self.reconnect_count += 1
                 return
             except (self.serial_mod.SerialException, OSError) as exc:
                 last_error = exc
@@ -818,8 +800,7 @@ class SerialSession:
         finally:
             # ESP32-S3 native USB CDC disappears during reset. Reopen it using
             # a bounded deadline instead of assuming the old handle survives.
-            self._reopen_until(time.monotonic() + max(10.0, self.timeout_s),
-                               count_reconnect=False)
+            self._reopen_until(time.monotonic() + max(10.0, self.timeout_s))
 
     def append_transcript(self, label: str, text: str) -> None:
         with self.transcript_path.open("a", encoding="utf-8", errors="replace") as fh:
@@ -928,6 +909,26 @@ def detect_profile(requested: str, boot: str) -> str:
     return "arduino"
 
 
+def _run_step(
+    session: SerialSession,
+    step: CommandStep,
+    default_timeout_s: float,
+    observations: Observations,
+) -> StepResult:
+    timeout = default_timeout_s if step.timeout_s is None else step.timeout_s
+    capture = session.command(step.command, timeout)
+    update_observations(observations, capture.output, count_resets=True)
+    observations.serial_reconnect_count = session.reconnect_count
+    observations.serial_framing_sync_count = session.framing_sync_count
+    return classify(
+        step,
+        capture.output,
+        capture.elapsed_s,
+        prompt_detected=capture.prompt_detected,
+        completed_within_deadline=capture.completed_within_deadline,
+    )
+
+
 def run_steps(
     session: SerialSession,
     steps: Iterable[CommandStep],
@@ -936,18 +937,7 @@ def run_steps(
 ) -> list[StepResult]:
     results: list[StepResult] = []
     for step in steps:
-        timeout = default_timeout_s if step.timeout_s is None else step.timeout_s
-        capture = session.command(step.command, timeout)
-        update_observations(observations, capture.output, count_resets=True)
-        observations.serial_reconnect_count = session.reconnect_count
-        observations.serial_framing_sync_count = session.framing_sync_count
-        result = classify(
-            step,
-            capture.output,
-            capture.elapsed_s,
-            prompt_detected=capture.prompt_detected,
-            completed_within_deadline=capture.completed_within_deadline,
-        )
+        result = _run_step(session, step, default_timeout_s, observations)
         results.append(result)
         if result.status != "PASS":
             break
@@ -976,57 +966,32 @@ def run_soak(
     framing_sync_start = session.framing_sync_count
     latencies: list[float] = []
     results: list[StepResult] = []
-    consecutive = 0
-    in_failure_burst = False
 
-    index = 0
     while time.monotonic() < deadline:
-        step = steps[index % len(steps)]
-        index += 1
-        timeout = default_timeout_s if step.timeout_s is None else step.timeout_s
-        capture = session.command(step.command, timeout)
-        output = capture.output
-        elapsed = capture.elapsed_s
-        update_observations(observations, output, count_resets=True)
-        observations.serial_reconnect_count = session.reconnect_count
-        observations.serial_framing_sync_count = session.framing_sync_count
-        result = classify(
-            step,
-            output,
-            elapsed,
-            prompt_detected=capture.prompt_detected,
-            completed_within_deadline=capture.completed_within_deadline,
-        )
+        step = steps[len(results) % len(steps)]
+        result = _run_step(session, step, default_timeout_s, observations)
         results.append(result)
         summary.command_counts[step.command] = summary.command_counts.get(step.command, 0) + 1
-        latencies.append(elapsed)
+        latencies.append(result.elapsed_s)
         if step.command.startswith("read "):
-            summary.worst_read_latency_s = max(summary.worst_read_latency_s, elapsed)
+            summary.worst_read_latency_s = max(summary.worst_read_latency_s, result.elapsed_s)
         if step.command == "recover":
             summary.recover_count += 1
 
-        if result.status == "PASS":
-            summary.pass_count += 1
-            consecutive = 0
-            in_failure_burst = False
-        elif result.status == "FAIL":
-            summary.fail_count += 1
-            consecutive += 1
-            if not in_failure_burst:
-                summary.consecutive_failure_bursts += 1
-                in_failure_burst = True
-        else:
-            summary.unknown_count += 1
-            consecutive += 1
-            if not in_failure_burst:
-                summary.consecutive_failure_bursts += 1
-                in_failure_burst = True
-
-        summary.worst_consecutive_failures = max(summary.worst_consecutive_failures, consecutive)
         if result.status != "PASS":
+            # Soak stops on its first failed or unknown result. Keep the
+            # original burst counters for consumers of the JSON report.
+            if result.status == "FAIL":
+                summary.fail_count = 1
+            else:
+                summary.unknown_count = 1
+            summary.consecutive_failure_bursts = 1
+            summary.worst_consecutive_failures = 1
             summary.status = "FAIL"
             break
-        if consecutive >= max_consecutive_failures:
+        summary.pass_count += 1
+        if max_consecutive_failures <= 0:
+            # Preserve the legacy failure on a nonpositive limit.
             summary.status = "FAIL"
             break
         if pacing_s > 0:
@@ -1040,8 +1005,6 @@ def run_soak(
         summary.min_latency_s = min(latencies)
         summary.mean_latency_s = statistics.fmean(latencies)
         summary.max_latency_s = max(latencies)
-    if summary.status == "PASS" and summary.unknown_count > 0:
-        summary.status = "UNKNOWN"
     if summary.status == "PASS" and summary.duration_s + 1.0 < duration_s:
         summary.status = "UNKNOWN"
     return summary, results
@@ -1609,7 +1572,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", help="serial port for a dry-run plan or hardware run")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--timeout-s", type=float, default=5.0)
-    parser.add_argument("--idle-timeout-s", type=float, default=0.25)
+    parser.add_argument(
+        "--idle-timeout-s", type=float, default=0.25,
+        help="legacy value recorded in JSON only. Serial reads use the command deadline.",
+    )
     parser.add_argument("--boot-settle-s", type=float, default=2.0)
     parser.add_argument("--profile", choices=("auto", "arduino", "idf"), default="auto")
     parser.add_argument("--verbose", action="store_true")
@@ -1637,7 +1603,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--heap-min-free-bytes", type=int)
     parser.add_argument("--soak-duration-s", type=float, default=0.0)
     parser.add_argument("--soak-pacing-s", type=float, default=0.1)
-    parser.add_argument("--soak-max-consecutive-failures", type=int, default=3)
+    parser.add_argument(
+        "--soak-max-consecutive-failures", type=int, default=3,
+        help="legacy limit. Soak stops on the first failure. Nonpositive limits fail even after a pass.",
+    )
     parser.add_argument("--transcript-path", type=Path)
     parser.add_argument("--json-path", type=Path)
     parser.add_argument("--markdown-path", type=Path)
@@ -1672,9 +1641,9 @@ def main(argv: list[str]) -> int:
     json_path = args.json_path or json_path
     markdown_path = args.markdown_path or markdown_path
 
-    dry_profile = "arduino" if args.profile == "auto" else args.profile
-    dry_steps = make_functional_steps(dry_profile, args.sample_count, args.include_stress)
     if args.dry_run:
+        dry_profile = "arduino" if args.profile == "auto" else args.profile
+        dry_steps = make_functional_steps(dry_profile, args.sample_count, args.include_stress)
         print("HIL dry run command plan:")
         for step in dry_steps:
             print(f"{step.test_id}: {step.command}")
@@ -1693,7 +1662,6 @@ def main(argv: list[str]) -> int:
             port=args.port,
             baud=args.baud,
             timeout_s=args.timeout_s,
-            idle_timeout_s=args.idle_timeout_s,
             transcript_path=transcript_path,
             verbose=args.verbose,
         )
