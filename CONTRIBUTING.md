@@ -40,7 +40,10 @@ Thank you for considering contributing to this project!
 
 ### Validation
 
-Run at least:
+Run the following checks from a full source checkout. The library archive
+omits the test suite, tools, build configuration and vendor PDFs. On Windows,
+use `.\scripts\pio.cmd` to select the VS Code-managed PlatformIO installation.
+On other platforms, replace that wrapper with `pio`.
 
 ```powershell
 python scripts/generate_version.py check
@@ -60,9 +63,10 @@ Arduino build validation uses PlatformIO Core 6.1.19. Changes affecting Arduino
 compilation should also build `esp32s3dev`, `esp32s2dev`, and
 `esp32s3dev_legacy_54` through `.\scripts\pio.cmd`. Changes affecting the native
 ESP-IDF example should build both configured IDF targets when `idf.py` is
-available.
-Doxygen is strict: undocumented public members or enum values, missing
-parameter/return documentation, and documentation errors fail the build.
+available. See the [ESP-IDF port notes](docs/IDF_PORT.md) for target commands.
+
+Undocumented public members or enum values, missing parameter/return
+documentation and other Doxygen errors fail the build.
 Generated HTML is written to `.pio/doxygen/html/`.
 The complete packaging and hardware qualification commands live in the
 [release checklist](docs/RELEASE_CHECKLIST.md).

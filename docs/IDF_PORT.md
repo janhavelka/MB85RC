@@ -1,140 +1,117 @@
 # ESP-IDF Port
 
-The core library is framework-neutral. Public headers and `src/` do not include
-Arduino or ESP-IDF framework headers, and all hardware access is supplied
-through `Config` callbacks.
+The core uses `Config` callbacks and has no Arduino or ESP-IDF dependencies.
+The diagnostic-only application in `examples/espidf_basic` owns its I2C bus
+and blocks on console input. Production applications must provide their own
+bus management and storage policy.
 
-The bundled native application is a diagnostic-only bring-up example, not a
-production shared-bus manager or storage service.
+## Build and configure
 
-`idf_component.yml` declares ESP-IDF 6.0.1 or newer and the `esp32s2` and
-`esp32s3` targets. CI pins both the declared 6.0.1 floor and 6.0.2 for each
-target rather than following a mutable release branch. Build the native example
-with an initialized ESP-IDF shell:
+`idf_component.yml` requires ESP-IDF 6.0.1 or newer for ESP32-S2 and ESP32-S3.
+CI builds both targets with 6.0.1 and 6.0.2. Run the command for your target
+from the repository root in an initialized ESP-IDF shell.
 
 ```bash
 idf.py -C examples/espidf_basic set-target esp32s3 build
 idf.py -C examples/espidf_basic set-target esp32s2 build
 ```
 
-The native ESP-IDF example in `examples/espidf_basic` owns only example-local
-resources:
+Check the board settings in `examples/espidf_basic/main/main.cpp` before
+building or flashing.
 
-- entry point: `app_main()`
-- I2C: `driver/i2c_master.h`
-- timing hook: `esp_timer_get_time()` through `Config::nowMs`
-- heap telemetry: `esp_get_free_heap_size()`,
-  `esp_get_minimum_free_heap_size()`, and
-  `heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT)`
-- CLI loop delay: `vTaskDelay()`
-- command input: fixed C buffers and `fgets()`
-- runtime framework telemetry: `esp_get_idf_version()` in `version` / `ver`
+- The example uses I2C port 0, GPIO 8 for SDA, GPIO 9 for SCL, 400 kHz and a
+  50 ms transaction timeout. Check external pull-ups and pin assignments.
+- The default base address is `0x50`. For different straps, set
+  `gCfg.i2cAddress` before `initializeDriverInterface(false)` in `app_main()`.
+  The startup wake uses this address before `beginDriver()` runs.
+- `beginDriver()` sets `gCfg.expectedVariant` to `DeviceVariant::AUTO`.
+  For MB85RC16V, change it to `MB85RC::DeviceVariant::MB85RC16V` and rebuild.
+  The example then uses `probe()` to read byte 0 because the part has no
+  Device ID. See the [device reference](DEVICE_REFERENCE.md) for valid bases
+  and supported commands.
 
-The Arduino and ESP-IDF examples share a command contract and the pure helpers
-in `examples/common/DiagnosticCore.h`: CRC updates, range checks, verified
-restoration, staged-result handling, bounded polling with an injected clock,
-and enum names. That header also supplies the native example's reset/rebind
-ordering, tested without an SDK. Each main retains its own printing and
-diagnostic demo suites. SDK-independent result mapping and transaction dispatch live in
-`examples/common/IdfI2cTransport.h`, shared with native tests. The example binds
-the SDK's error constants and transaction functions to those helpers.
-The IDF example must not include Arduino sources or compatibility
-facades such as `Arduino.h`, `Wire.h`, `String`, `Serial`, or `TwoWire`.
-`tools/check_idf_example_contract.py` enforces this native-IDF boundary and the
-expected command coverage.
+## Console
 
-## Command Coverage
+The CLI reads commands with `fgets()` into fixed C buffers. Use `help` for
+syntax, `version` or `ver` for the SDK version from `esp_get_idf_version()`,
+and `settings`, `drv`, `size` and `heap` to inspect the active configuration,
+driver health, memory capacity and heap. `variants` lists parts without
+changing the selection.
 
-The native IDF CLI exposes the same driver-facing workflows as the Arduino CLI:
+The native CLI requires a `!` suffix for every command that writes FRAM.
+Unsuffixed forms display a confirmation request. Check the address, length
+and data before sending a confirmed command.
 
-- AUTO variant discovery, active capacity, and Device ID diagnostics
-- addressed read, dump/hexdump, text, strings, CRC, and verify commands
-- current-address reads for diagnostics
-- HS/Sleep support, entry/wake, and driver diagnostics
-- heap telemetry with `heap`
-- stress, selftest, random benchmark, and typed demo commands
+| Effect | Confirmed commands |
+| --- | --- |
+| Write or fill the selected range | `write! <addr> <byte> [byte...]`, `fill! <addr> <value> <len>` |
+| Exercise scratch memory and attempt restoration | `selftest!`, `rw_suite!`, `xfer_demo!`, `typed_demo!`, `stress! [N]`, `stress_mix! [N]`, `randbench! [N]` |
 
-Both example CLIs configure `DeviceVariant::AUTO`; `variants` lists device
-metadata and does not select a variant. For the no-Device-ID `MB85RC16V`, set
-`expectedVariant` explicitly in the example configuration and rebuild before
-running memory diagnostics. The core already supports that explicit binding.
+Use disposable data or an independent backup. An interruption or failed
+restore can leave memory changed. The CLI rejects overlong lines and
+preserves the original arguments in confirmation prompts. The 192-byte
+buffer must fit the command, `!`, newline and string terminator. Split a
+long write into shorter commands. Both `write` and `verify` accept up to
+64 bytes per line. Use decimal or a `0x` prefix for hexadecimal. A leading
+zero selects octal. Byte values, including the fill value, must be 0 to 255.
 
-Destructive FRAM commands require explicit confirmation forms:
+## Transport
 
-- `write! <addr> <byte> [byte...]`
-- `fill! <addr> <value> <len>`
-- `selftest!`
-- `rw_suite!`
-- `xfer_demo!`
-- `stress! [N]`
-- `stress_mix! [N]`
-- `randbench! [N]`
-- `typed_demo!`
+The example uses `driver/i2c_master.h` for synchronous transactions.
+`examples/common/IdfI2cTransport.h` provides SDK-independent result mapping
+and dispatch. A TX-only request ends with STOP, a read-only request skips
+TX and a combined request uses a repeated START. The driver supplies a
+timeout per transaction. Initialization and reset also manage the controller
+and wait for wake recovery.
 
-Unconfirmed forms print the affected operation and exact `!` command required
-instead of writing memory.
+Each callback returns a terminal `TransportResult` without retrying or
+recovering the bus. Success reports the full buffer lengths, excluding
+special framing. On failure the example reports zero completed bytes
+because it has no partial counts. A partial write is still possible.
+A submitted write that returns `ESP_ERR_INVALID_RESPONSE`
+or `ESP_ERR_NOT_FOUND` maps to `TransportCode::NACK_UNSPECIFIED`
+(`Err::I2C_NACK`) with `WriteCommit::INDETERMINATE`. Reconcile by readback
+before retrying.
 
-## Transport Notes
+`Config::i2cSpecial` handles Device ID, High-speed (HS), Sleep entry and
+wake framing. The Device ID path emits `0xF8` and `0xF9` manually. Normal
+scans cover `0x08` through `0x77`, excluding reserved address `0x7C`.
 
-The native IDF transport implements terminal `TransportResult` write/write-read
-callbacks and the special callback for the reserved Device ID sequence,
-HS-prefixed transfers, Sleep entry, and Sleep wake stimulus. Each callback maps
-one completed physical attempt, exact TX/RX lengths, and conservative write
-commit knowledge; it performs no retry or bus recovery. The example calls
-zero-I/O `bind()` before scheduling the explicit identity read.
+On supported variants, `hs enter` enables an HS prefix on subsequent memory
+transactions. STOP ends HS on the device. The example keeps SCL at **400 kHz**
+throughout. To test 3.4 MHz operation, use an adapter that changes the bus
+speed after the master code and measure the resulting clock on the board.
 
-The callback timeout is forwarded to each synchronous SDK transaction. This
-does not impose a deadline on the whole initialization or reset sequence, which
-also performs controller management and the explicit wake recovery wait.
+## Wake and reset
 
-ESP-IDF's transmit result does not identify which byte was NACKed. The example
-therefore maps an invalid-response/not-found result to
-`TransportCode::NACK_UNSPECIFIED` (`Err::I2C_NACK`) and retains
-`WriteCommit::INDETERMINATE` once a memory write was issued;
-it never upgrades that outcome to `NOT_COMMITTED` or encourages a blind retry.
+The example supplies `Config::nowMs` from `esp_timer_get_time() / 1000`.
+After a successful `sleep wake`, it waits one scheduler tick at a time,
+samples the same clock and calls `tick()`. It calls `recover()` only after
+the configured microsecond wait has elapsed and the driver reports `AWAKE`.
+If the wait limit expires, it returns `TIMEOUT` without attempting recovery.
 
-After a successful `sleep wake`, the native CLI waits one scheduler tick at
-a time and samples `esp_timer_get_time()` to refresh the driver's wake state.
-It calls `recover()` once both the configured microsecond wait has elapsed
-and the driver reports `AWAKE`. The first tick can arrive almost immediately.
-If the clock stalls, a bounded wait returns `TIMEOUT` without attempting recovery.
+Startup and `iface_reset` follow the same order in
+`examples/common/DiagnosticCore.h`.
 
-Startup and `iface_reset` clear cached driver state before initializing the
-interface. Once the bus is usable, the example sends an address-only wake and
-waits at least the configured/datasheet recovery time before binding and checking
-identity. This also handles a FRAM that stayed asleep while the MCU restarted.
-If controller deletion fails, reset retains the live handle and does not take
-over its GPIO pins. GPIO errors or SDA/SCL still LOW also fail reset.
-An interface or wake failure leaves the driver unbound so a later reset can
-retry. Failed identification retains the new binding for explicit `id`/`recover`
-attempts. Reset does not consume retained cooperative results or restore
-partially written memory.
+1. Call `end()` to invalidate cached driver state. This cancels active work
+   and retains any terminal transfer result. A pending result blocks the
+   next `bind()` until the owner calls `takeTransferResult()`. Reset cannot
+   undo partial writes.
+2. Initialize the controller. On `iface_reset`, first delete the old bus and
+   recover the pins. Failed deletion leaves the live handle and pins alone.
+   GPIO errors or SDA/SCL held low also fail reset.
+3. Send an address-only wake even if the MCU just restarted. A sleeping FRAM
+   can retain its state across an MCU reset. Wait at least 400 microseconds
+   and honor longer configured or previously active recovery times.
+4. Call `bind()` without bus I/O, then check identity or presence. Interface
+   or wake errors leave the driver unbound. Failed identification keeps the
+   new binding for `id` or `recover`.
 
-This demonstrates the protocol path, but it does not prove real
-3.4 MHz operation or Sleep current on hardware until board validation is
-recorded.
+For production, keep controller locking, timing and recovery outside the
+driver. Serialize access to each instance and keep callback contexts alive
+until `end()` or a successful replacement binding, even when the subsequent
+identity check fails. The driver is neither internally thread-safe nor ISR-safe.
 
-The Device ID path uses the reserved `0x7C` controller sequence only inside
-`I2cSpecialOp::READ_DEVICE_ID`; normal scan/device transfers retain conventional
-7-bit policy.
-
-For a production adapter:
-
-- keep the bus handle, locking, controller timeout, retry, and recovery policy
-  outside the MB85RC instance;
-- return only terminal results and enforce the supplied per-transaction timeout;
-- report exact callback-buffer TX/RX progress, excluding hidden special framing;
-- preserve `WriteCommit::INDETERMINATE` unless the backend proves no requested
-  data was accepted, or proves complete acceptance before a later
-  timeout/bus/I/O failure; full acceptance requires exact completion counts and
-  cannot be inferred from a NACK;
-- implement Device ID, High-speed, Sleep, and wake framing only through
-  `Config::i2cSpecial`, without admitting reserved `0x7C` as a normal device;
-- keep callback contexts alive until `end()` or an accepted replacement binding,
-  including when `begin()` binds successfully but its identity check fails; and
-- serialize all calls touching the same instance because the driver is not
-  internally thread-safe or ISR-safe.
-
-When `Config::nowMs` is null, core health timestamps remain `0`. The IDF
-example supplies `nowMs` from `esp_timer_get_time() / 1000`, intentionally
-matching the driver's `uint32_t` millisecond contract.
+Native tests exercise the shared helpers without an SDK.
+`python tools/check_idf_example_contract.py` checks CLI coverage, integration
+with the helpers and the absence of Arduino compatibility code.

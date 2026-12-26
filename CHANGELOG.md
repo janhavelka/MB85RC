@@ -9,13 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Explained how to update a source snapshot and verify partial writes.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o.,
-  Jan Havelka, info@thymos.cz.
-- Clarified agent ownership, one branch per promptset, and automatic commit/push of verified work chunks.
+- Made the Arduino quick start read-only. Documented binding lifetime,
+  transport limits, partial writes and how to update pinned source snapshots.
+- Consolidated driver state resets, Device ID reads and transport checks.
+  Removed unused example helpers and shared command handling between the
+  functional and soak runners. The public driver API is unchanged.
+- Updated the device tables and hardware checklist. Endurance includes reads
+  and writes. The native ESP-IDF example sends High-speed framing at 400 kHz.
+- Unified author, copyright and contact metadata for THYMOS Solution s.r.o.,
+  Jan Havelka and info@thymos.cz.
 
 ### Fixed
 
+- Abort Arduino `selftest` and `rw_suite` before any writes if a backup
+  read fails. Check MB85RC16V presence at startup and after interface reset
+  without attempting the unsupported Device ID command.
+- Preserve arguments in ESP-IDF confirmation prompts and discard overlong
+  command lines. Reject malformed or out-of-range arguments to `write!`
+  and `fill!`, including fill values that exceed one byte.
 - Account for millisecond clock truncation after Sleep wake. The default gate
   is now 2 ms. The native ESP-IDF CLI waits for both the recovery interval
   and the driver's `AWAKE` state before checking the device.

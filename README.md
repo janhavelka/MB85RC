@@ -1,17 +1,17 @@
 # MB85RC Driver Library
 
-Framework-neutral MB85RC-family FRAM I2C driver with Arduino/PlatformIO and
-ESP-IDF examples for ESP32-S2 / ESP32-S3.
+I2C driver for six [MB85RC FRAM variants](docs/DEVICE_REFERENCE.md), from
+512 bytes to 128 KiB. Applications supply the bus callbacks. The repository
+includes Arduino and ESP-IDF examples for ESP32-S2 and ESP32-S3.
 
 Library version: `4.2.0` (package metadata).
 Release tag: [v4.2.0](https://github.com/janhavelka/MB85RC/releases/tag/v4.2.0).
-Later development changes are listed under [Unreleased](CHANGELOG.md#unreleased).
+The [changelog](CHANGELOG.md) lists later changes under Unreleased.
 
 ## Features
 
 - Injected, terminal I2C callbacks with no framework dependency in library code
 - Zero-I/O `bind()`, bus-silent `tick()` and `end()`, plus compatibility `begin()`
-- Six runtime variants, covering 512 B through 128 KiB
 - One-transaction read/write/verify primitives and bounded chunked helpers
 - Cooperative jobs with request IDs, cancellation, timeout, partial progress,
   readback reconciliation, and retained exactly-once results
@@ -22,25 +22,24 @@ Later development changes are listed under [Unreleased](CHANGELOG.md#unreleased)
 
 ### PlatformIO
 
-Add to `platformio.ini`:
+For the published release, add this dependency to your environment in
+`platformio.ini`.
 
 ```ini
 lib_deps =
-  https://github.com/janhavelka/MB85RC.git#<reviewed-immutable-commit>
+  https://github.com/janhavelka/MB85RC.git#v4.2.0
 ```
 
-Use `#v4.2.0` for this release. To use changes listed under Unreleased,
-pin a reviewed full commit containing them. Keep production dependencies on an
-immutable release or commit.
+To include unreleased changes, replace `v4.2.0` with the full SHA of a
+reviewed commit.
 
 ### Manual
 
 Take `include/MB85RC/`, `src/` and `LICENSE` from the same revision.
 Record its commit and any local changes so the snapshot can be refreshed.
-For a driver fault such as incorrect reporting after a partial write,
-keep the reproducer and fix in this library. Update each pinned or copied
-consumer and replay the fault through its I2C callbacks. The application
-still decides how to recover its settings after an interrupted write.
+When updating a snapshot, replay any partial-write tests through the
+application's I2C callbacks. The application decides how to recover its
+settings after an interrupted write.
 
 ### ESP-IDF Component
 
@@ -53,7 +52,7 @@ The component metadata requires ESP-IDF 6.0.1 or newer. CI builds the declared
 6.0.1 floor and 6.0.2 for both supported targets. Local validation requires
 `idf.py` on PATH.
 
-Build the native ESP-IDF diagnostic CLI with:
+From an initialized ESP-IDF shell, run the command for your target.
 
 ```bash
 idf.py -C examples/espidf_basic set-target esp32s3 build
@@ -65,13 +64,13 @@ version telemetry are maintained in the [ESP-IDF port notes](docs/IDF_PORT.md).
 
 ## Quick Start
 
-This snippet uses the repository's example-only Arduino transport adapter from
-`examples/common/I2cTransport.h`. It is packaged with the examples and remains
-outside the public library API. Production applications should provide an
-equivalent adapter around their application-owned bus, locking, timeout, and
-recovery policy. Make `examples/` available on the include path for this snippet.
+This Arduino sketch checks the identity of an MB85RC256V at `0x50` and reads
+byte zero without writing FRAM. Check the SDA and SCL pins for your board.
+Put `examples/` on the include path to use the bundled Wire adapter. It is
+example code, separate from the public driver API.
 
 ```cpp
+#include <Arduino.h>
 #include <Wire.h>
 #include "MB85RC/MB85RC.h"
 #include "common/I2cTransport.h"
@@ -81,7 +80,9 @@ transport::WireContext wireContext;
 
 void setup() {
   Serial.begin(115200);
-  if (!transport::initWire(wireContext, Wire, 8, 9, 400000, 50)) {
+  constexpr uint16_t timeoutMs = 10;
+  if (!transport::initWire(wireContext, Wire, 8, 9, 400000, timeoutMs)) {
+    Serial.println("Wire initialization failed");
     return;
   }
 
@@ -93,30 +94,29 @@ void setup() {
   cfg.maxTxBytes = transport::MAX_TX_BYTES;
   cfg.maxRxBytes = transport::MAX_RX_BYTES;
   cfg.i2cAddress = 0x50;
+  cfg.i2cTimeoutMs = timeoutMs;
   cfg.expectedVariant = MB85RC::DeviceVariant::MB85RC256V;
 
-  // Passive configuration: validates everything and performs zero I2C.
+  // Validate configuration without touching the bus.
   MB85RC::Status st = device.bind(cfg);
   if (!st.ok()) {
     Serial.printf("Bind failed: %s\n", st.msg);
     return;
   }
 
-  // Presence/identity is an explicit owner-scheduled operation.
   MB85RC::DeviceId identity;
-  if (!device.readDeviceId(identity).ok()) {
-    return;
-  }
-
-  const uint8_t written = 0x42;
-  MB85RC::WriteCommit commit = MB85RC::WriteCommit::NOT_APPLICABLE;
-  if (!device.writeOnce(0x0000, &written, 1, &commit).ok()) {
+  st = device.readDeviceId(identity);
+  if (!st.ok()) {
+    Serial.printf("Identification failed: %s\n", st.msg);
     return;
   }
 
   uint8_t value = 0;
-  if (device.readByte(0x0000, value).ok()) {
-    Serial.printf("Read: 0x%02X\n", value);
+  st = device.readByte(0, value);
+  if (st.ok()) {
+    Serial.printf("Read: 0x%02X\n", static_cast<unsigned>(value));
+  } else {
+    Serial.printf("Read failed: %s\n", st.msg);
   }
 }
 
@@ -125,46 +125,47 @@ void loop() {
 }
 ```
 
-The default `expectedVariant` is `DeviceVariant::AUTO`. `bind()` is still
-bus-silent in that mode and requires `Config::i2cSpecial`; memory access remains
-unavailable until an explicit Device ID read selects a supported variant.
-Production fixed-BOM integrations should select the exact variant and validate
-its identity before publishing the device ready. `MB85RC16V` has no Device ID
-command and must be selected explicitly.
+### Selecting a device
 
-`Config::i2cAddress` is the board strap base address, not a memory-bank encoded
-transaction address. Two-byte A2/A1/A0 variants accept `0x50`-`0x57`; variants
-that encode upper memory bits in the transaction address accept only
-unambiguous bases (`MB85RC04V` and `MB85RC1MT`: `0x50`, `0x52`, `0x54`,
-`0x56`; `MB85RC16V`: `0x50`).
+The default `DeviceVariant::AUTO` requires `Config::i2cSpecial`. After
+`bind()`, call `readDeviceId()` to select a variant before accessing memory.
+`probe()` and `readDeviceIdRaw()` leave the selection unchanged. For a known
+part, set `expectedVariant` explicitly and check the identity before use.
+MB85RC16V has no Device ID. Select it explicitly and call `probe()` for a
+presence check that reads byte zero.
+
+Set `Config::i2cAddress` to the 7-bit base selected by the board straps. The
+driver adds any bank bits. MB85RC04V and MB85RC1MT require an even base from
+`0x50` to `0x56`. MB85RC16V requires `0x50`. The other parts accept any base
+from `0x50` to `0x57`. See the address table in the [device reference](docs/DEVICE_REFERENCE.md).
+
+### Transport limits and binding lifetime
 
 `Config::i2cTimeoutMs` defaults to `MB85RC::DEFAULT_I2C_TIMEOUT_MS` (`50`) and
 must be in `MB85RC::MIN_I2C_TIMEOUT_MS..MB85RC::MAX_I2C_TIMEOUT_MS`
 (`1..1000`). The injected transport owns the actual controller timeout; this
 value is the per-transaction deadline passed to callbacks.
 
-`Config::maxTxBytes` and `Config::maxRxBytes` describe the TX and RX buffer
-capacities of the injected transport. TX capacity includes memory-address bytes;
-RX capacity covers returned data. `bind()` rejects a capacity too small for one
-valid transaction without I2C. Capacities larger than the core's fixed 128-byte
-buffers are valid; active operations clamp
-to the smaller core limit. For a two-byte-address variant and
-`maxTxBytes = 126`, `maxWriteDataBytes()` is 124, matching a 124-byte owner
-payload plus its two address bytes.
+`Config::maxTxBytes` must hold the memory address and at least one data byte.
+`Config::maxRxBytes` must be positive. `AUTO` requires at least three bytes
+in each direction. Fixed variants can bind with smaller buffers where the
+address fits, but a Device ID read always needs three RX bytes.
+The core caps transactions at 128 bytes in each direction. For a two-byte
+address and `maxTxBytes = 126`, `maxWriteDataBytes()` is 124.
 
 You can reuse the current settings with `device.bind(device.getConfig())` or
-`device.begin(device.getConfig())`. Both reset the usual cached driver state.
+`device.begin(device.getConfig())`. An accepted binding resets identity,
+health counters, mode flags and current-address tracking. Ensure the bus
+is ready and the part awake before communicating with it.
 `Config::i2cUser`, `Config::timeUser`, and the state they reference must remain
 valid until `end()` or another accepted binding replaces the configuration.
 A rejected `bind()` preserves the previous binding. Compatibility `begin()`
-binds first, then identifies or probes the device: a later identification/probe
-failure leaves the new configuration active even though `begin()` returns an
-error. Prefer `bind()` followed by explicit identity checks for clear lifecycle
-control.
+binds first, then identifies or probes the device. If the second step fails,
+`begin()` returns an error and keeps the new configuration.
 
-Applications that need meaningful health timestamps or Sleep wake gating should
-inject `Config::nowMs`. Without it, health timestamps remain `0` and a successful
-`wake()` reports `AWAKE` immediately; the caller must enforce the recovery wait.
+For health timestamps and Sleep recovery, supply `Config::nowMs` and use the
+same millisecond clock for `tick()` and `pollTransfer()`. Without it, timestamps
+remain zero and the caller must enforce the recovery wait.
 
 ## I2C Ownership And Concurrency
 
@@ -220,8 +221,9 @@ before I2C and invoke zero or one transport callback. Valid work therefore has
 transport occupancy bounded by `T` when the callback enforces that deadline.
 Length must be `1..R` for reads/verifies or `1..W` for writes. There is no hidden
 wait, retry, recovery, or allocation.
-`writeOnce()` returns the transport's commit knowledge; an accepted write is
-still not persistence proof when WP is high.
+`writeOnce()` returns a `Status`. Pass a `WriteCommit*` to also receive the
+transport's knowledge of the write. Read back critical data to check for
+hardware write protection or a mismatch.
 
 This is the preferred surface for normal reads/writes performed by an external
 bus-owner task when one physical transaction per scheduler poll is required.
@@ -256,9 +258,10 @@ status, readback status, commit state, and mismatch evidence without retaining
 buffer pointers in those snapshots. Caller buffers must remain valid while the
 request is active or waiting for reconciliation, and input bytes must remain unchanged.
 One terminal result blocks new cooperative requests and rebinding until
-`takeTransferResult()` consumes it exactly once. Inspect terminal state and
-status even when the completed byte count equals the request length: a full
-accepted prefix can still end in cancellation, timeout, or failed verification.
+`takeTransferResult()` consumes it. Even `end()` retains the result and
+cancels active work. Check the terminal state and status even when every
+byte was accepted. Cancellation, timeout or failed verification can still
+follow the write.
 
 ### Rare Or Maintenance Operations
 
@@ -294,10 +297,12 @@ the Examples section.
 
 Sleep entry is emitted through `Config::i2cSpecial` as `F8h` plus the active
 device address word, repeated START, then `86h`. On success the driver marks the
-device asleep and invalidates current-address tracking. `wake()` sends the wake
-stimulus, then the application must wait at least `sleepRecoveryUs()` (400 us
-by default) before access or `recover()`. With `Config::nowMs` supplied, the
-driver also gates I/O until the rounded-up recovery interval plus one more
+device asleep and invalidates current-address tracking. On a Sleep-capable
+part, `wake()` sends a stimulus when the state is `ASLEEP` or `UNKNOWN`.
+It does nothing when already `AWAKE`. After the stimulus, wait at least
+`sleepRecoveryUs()` (400 microseconds by default) before access or
+`recover()`. With `Config::nowMs` supplied, the driver also gates I/O until
+the rounded-up recovery interval plus one more
 millisecond has passed on that clock. This gives a 2 ms default gate even
 when the next clock boundary follows wake immediately. Use `tick()` with the
 same clock to refresh the state. Without a clock the driver reports `AWAKE`
@@ -306,8 +311,8 @@ The core inserts no hidden delay. An unspecified NACK,
 timeout, bus/I/O error, or malformed completion during Sleep entry can leave the
 hardware effect ambiguous; the driver then reports
 `SleepState::UNKNOWN`, blocks normal I2C, and requires an explicit `wake()`.
-A failed wake remains `UNKNOWN`; with an injected clock, a successful wake enters
-`WAKING` until the recovery gate expires.
+If the wake transaction fails, the state becomes `UNKNOWN`. With an
+injected clock, a successful wake enters `WAKING` until the recovery gate expires.
 
 ## Data And Driver State
 
@@ -318,7 +323,7 @@ program cycle, erase procedure, write delay, or ACK polling.
 
 `writeByte()`, `write()`, and `fill()` report transport acceptance. A successful
 status means the addressed I2C write transaction, or every chunk in a bulk
-operation, returned a complete terminal `TransportResult::OK`. It does not prove
+operation, returned `TransportCode::OK` with complete byte counts. It does not prove
 that bytes persisted when the external `WP` pin is asserted. The device can ACK a
 write while hardware write protection prevents memory from changing, and the core
 driver has no software-visible WP state.
@@ -339,9 +344,8 @@ return the write/fill error without issuing readback. The cooperative
 owner recover the bus, and resumes with readback only. Never resend an
 indeterminate write before reconciliation.
 
-Before an intentional maintenance rewrite, verify the desired bytes first and
-skip the write when they already match. Endurance and atomic record updates
-remain the application's data-layout responsibility.
+If you already know the stored bytes match the desired value, skip the write.
+A separate comparison read also consumes endurance.
 
 ### Current Address Semantics
 
@@ -351,14 +355,19 @@ disturbed by diagnostics or failed transactions. Use explicit-address
 `read(address, ...)` for deterministic production workflows, especially after
 power loss, bus errors, `probe()`, or `recover()`. `readCurrentAddress()` is best
 reserved for diagnostics or carefully controlled transaction sequences after a
-known successful addressed read/write by the same instance.
+known successful addressed read/write by the same instance. The driver
+rejects an unknown pointer or a range that crosses the end of memory. A
+successful access ending at the last byte sets the next address to zero.
 
 ### State And Health
 
-`isOnline()` is a compatibility name for "passively bound"; it stays true in
-diagnostic `DEGRADED` and `OFFLINE` states. Use `state()` for health display,
-never for transport admission policy: `OFFLINE` never suppresses an
-owner-requested transaction or claims bus-recovery authority.
+`isInitialized()` and `isOnline()` both report whether a binding exists.
+They stay true in diagnostic `DEGRADED` and `OFFLINE` states. `state()`
+reports health without suppressing owner-requested transactions.
+
+`probe()` checks identity or presence without updating health counters.
+`recover()` performs a tracked check and clears current-address tracking.
+It can select an `AUTO` variant. The application handles physical bus recovery.
 
 `getSettings()` returns a cache-only `SettingsSnapshot` and never touches the
 bus or health counters. `totalSuccess()`/`totalFailures()` count tracked results
@@ -387,17 +396,17 @@ decisions.
 For configuration records or other critical data, keep the transaction policy in
 the application layer:
 
-1. Use fixed-size slots or a small journal. Start each record with
-   magic/version/length/sequence/CRC fields and keep its validity marker invalid
-   while the record is being written.
+1. Keep the last valid record intact. Choose a different slot in a small
+   journal, invalidate its marker and verify that the marker is invalid.
 2. Write the header and payload, with CRC covering the payload and any fields
    needed to reject torn records.
 3. Read back with `verify()` and reject the update if any byte mismatches.
 4. Mark the record valid last, then verify that marker.
 5. On boot, scan records, validate magic/version/length/CRC and the valid marker,
    then choose the newest sequence number.
-6. Size the slot count and rewrite cadence from the actual part's endurance and
-   retention limits, voltage range, and temperature profile.
+6. Count both reads and writes, including verification reads, against
+   [per-byte endurance](docs/DEVICE_REFERENCE.md).
+   Size the journal for the part's retention, voltage and temperature limits.
 
 ## Examples
 
@@ -411,25 +420,26 @@ different part. To use `MB85RC16V`, set the example's `expectedVariant` to
 `DeviceVariant::MB85RC16V` and rebuild, because that part has no Device ID
 command. Other fixed-variant configurations also require editing this setting.
 
-Both CLIs expose these workflows; `help` lists complete syntax:
+Run `help` on either CLI for command syntax.
 
 | Commands | Purpose |
 | --- | --- |
 | `cfg` / `settings`, `drv`, `heap` | Configuration, driver health, and firmware heap |
 | `id`, `idraw`, `variants`, `size` | Identity, supported parts, and active capacity |
 | `read` / `dump` / `hexdump`, `text`, `strings`, `crc`, `verify` | Memory inspection and comparison |
+| `write`, `fill` | Replace bytes or fill a range with a single value |
 | `current` / `cur` | Current-address reads after a known addressed access |
 | `hs`, `sleep` | Capability reports and supported mode transitions |
 | `scan`, `probe`, `recover`, `iface_reset` | Bus and device diagnostics/recovery |
 | `selftest`, `rw_suite`, `xfer_demo`, `typed_demo` | Read/write/verify, cooperative transfer, and typed storage demos |
 | `stress`, `stress_mix`, `randbench` | Scratch-memory stress and timing |
 
-ESP-IDF requires explicit confirmation before changing FRAM contents:
-`write!`, `fill!`, `selftest!`, `rw_suite!`, `stress!`, `stress_mix!`,
-`xfer_demo!`, `randbench!`, and `typed_demo!`. Arduino uses the unsuffixed
-command names. Temporary diagnostic writes require backup and verified
-restoration; interruption or a failed restore can leave changed memory. Scratch
-ranges and stress limits differ between the examples.
+**Use disposable data or a verified backup.** Arduino executes write commands
+immediately. ESP-IDF requires a `!` suffix for every command that writes
+FRAM. Neither `write` nor `fill` restores the previous contents.
+The diagnostic suites and benchmarks attempt to restore scratch data.
+Interruption or a failed restore can leave memory changed. Scratch ranges
+and stress limits differ between the examples.
 
 ### Adapter Capabilities
 
@@ -439,35 +449,33 @@ two-byte-address variants this permits 126-byte write-data and 128-byte read
 chunks while keeping timeout ownership in the example transport.
 
 If the Arduino interface becomes unready, `scan` and transport operations refuse
-further bus traffic. Run `iface_reset` to reinitialize it; a successful reset
-rebinds the driver and repeats Device ID selection. The Validation section
+further bus traffic. Run `iface_reset` to reinitialize it. A successful reset
+rebinds the driver and repeats the identity or presence check. The Validation section
 below describes the legacy-core recovery exception.
 
 The Arduino `Wire` adapter implements the Device ID special operation only;
 `hs enter`, `hs exit`, `sleep enter`, and `sleep wake` return `UNSUPPORTED`
 before bus traffic. The native ESP-IDF adapter implements Device ID, HS-prefixed
-transfers, Sleep entry, and wake stimulus. Actual 3.4 MHz operation and Sleep
-current require hardware qualification.
+transfers, Sleep entry, and wake stimulus. It keeps SCL at **400 kHz** even
+after `hs enter`. Actual 3.4 MHz operation and Sleep current require hardware
+qualification.
 
 ESP-IDF startup and `iface_reset` invalidate cached driver state, initialize the
-interface, and wake the FRAM before binding and checking identity. This handles
+interface, and wake the FRAM before binding and checking identity or presence. This handles
 a part that stayed asleep through an MCU reset. See the
 [ESP-IDF port notes](docs/IDF_PORT.md) for reset failure and retained-result
 behavior.
 
 ### ESP-IDF CLI Inspection Examples
 
-```text
-hexdump 0x0000 128        # Hex + ASCII view of a region
-text 0x0000 64           # Unescaped text display
-strings 0x1000 512 6      # Scan a window with a minimum string length
-crc 0x0000 1024          # CRC32 over a region for quick verification
-verify 0x0020 55 55 55 55 # Compare live FRAM bytes against expected values
-current 16               # Continue after a known successful addressed access
-rw_suite!                # Confirmed deterministic read/write/fill/verify suite
-xfer_demo!               # Confirmed poll-chunked transfer API demo
-sleep wake               # Wake, wait recovery interval, then recover
-```
+| Read-only command | Result |
+| --- | --- |
+| `hexdump 0x0000 128` | Addressed rows of hexadecimal bytes |
+| `text 0x0000 64` | Printable ASCII with other bytes escaped as `\xNN` |
+| `strings 0 512 6` | Printable runs of at least six bytes in the first 512 bytes |
+| `crc 0 512` | CRC32 over the first 512 bytes |
+| `verify 0x0020 0x55 0x55` | Compare two bytes at offset 32 with the specified values |
+| `current 16` | Read 16 bytes from a known current address |
 
 ### Example Helpers
 
@@ -485,8 +493,8 @@ sleep wake               # Wake, wait recovery interval, then recover
 ## Validation
 
 The Arduino ESP32-S3/S2 examples are exact-pinned to pioarduino
-Espressif platform `55.03.311` (Arduino-ESP32 `3.3.11`, ESP-IDF `5.5.5`) and
-require PlatformIO Core `6.1.19` or newer. The `esp32s3dev_legacy_54`
+Espressif platform `55.03.311` (Arduino-ESP32 `3.3.11`, ESP-IDF `5.5.5`).
+CI pins PlatformIO Core `6.1.19`. The `esp32s3dev_legacy_54`
 environment is a build-only source-compatibility check for the previous
 `54.03.20` stack; normal builds and HIL use the current pin.
 The legacy 3.2.0 Wire core can retain its mutex when buffers are missing. After
@@ -500,24 +508,26 @@ paths or use a short session-local core path, for example
 `$env:PLATFORMIO_CORE_DIR='C:/pio'`, before installing/building the environment.
 
 Run the required native tests, Python contract/evidence checks, and strict
-Doxygen build listed in [Contributing](CONTRIBUTING.md#validation). The
+Doxygen build listed under Validation in [Contributing](CONTRIBUTING.md). The
 [release checklist](docs/RELEASE_CHECKLIST.md) adds complete Arduino/ESP-IDF
 builds, packaging, and physical qualification. On Windows, use
 `.\scripts\pio.cmd` for PlatformIO commands.
 
-`hil_runner.py` requires an explicit `--port` for both plan-only and real runs;
-`--dry-run` never opens hardware. Its current functional and soak plans require
-Device ID. Explicit `MB85RC16V` configuration enables CLI memory diagnostics,
-but that part needs a dedicated/manual plan without `id`/`idraw`;
-`--require-variant` checks identity and does not change the plan.
+**Both hardware-in-the-loop (HIL) plans write FRAM**, even without stress
+tests. Check the fixture first. `tools/hil_runner.py` evaluates
+`--require-variant` after collection. Both plans require Device ID, so use a
+separate plan without `id` or `idraw` for MB85RC16V. To preview commands
+without opening hardware, use `--dry-run --port PREVIEW` and specify
+`--profile arduino` or `--profile idf`.
 
 HIL checks response timing and completeness, memory byte counts, restoration
 results and driver health. The response budget starts after each command write.
 The host must receive the complete prompt by the deadline for that step.
 A late prompt fails the run and stops further commands.
 
-Native ESP-IDF's unescaped `text` output is excluded from
-automatic byte validation; hexadecimal reads and CRC remain covered. Keep full
+The ESP-IDF plan omits `text` because printable data can resemble the console
+prompt. It checks hexadecimal byte counts and the CRC response format and
+range. Compare contents against an independent fixture baseline. Keep full
 transcripts and result excerpts private because they can contain original FRAM
 contents. The release checklist describes collection integrity, strict gates,
 and how to share reviewed summaries.
@@ -530,17 +540,16 @@ power profile, and bus topology; qualify each production configuration.
 
 The public headers under `include/MB85RC/` are the authoritative API contract.
 Create `.pio/doxygen/`, then run `doxygen Doxyfile` from the checkout to
-generate the reference there. Strict generation rejects undocumented public API,
+generate `.pio/doxygen/html/index.html`. Strict generation rejects undocumented public API,
 parameter/return omissions, invalid commands, and unresolved documentation links.
 
-- `CHANGELOG.md` - release history and GitHub release note source
-- `docs/DEVICE_REFERENCE.md` - maintained MB85RC-family behavior reference
-- `docs/IDF_PORT.md` - ESP-IDF portability and native example notes
-- `docs/RELEASE_CHECKLIST.md` - release verification checklist
-- `docs/reference-pdfs/` - retained vendor datasheets and fact sheet
-- `CONTRIBUTING.md` - contribution workflow and required validation
-- `SECURITY.md` - supported-version and vulnerability-reporting policy
-- `Doxyfile` - builds strict public-header and maintained-documentation output
+- [Device reference](docs/DEVICE_REFERENCE.md) covers the six parts and cites
+  the vendor PDFs in the source checkout under `docs/reference-pdfs/`.
+- [ESP-IDF port notes](docs/IDF_PORT.md) cover the native bus and CLI.
+- [Contributing](CONTRIBUTING.md) and the [release checklist](docs/RELEASE_CHECKLIST.md)
+  list local tests, builds, packaging and hardware checks.
+- [Changelog](CHANGELOG.md) and [security policy](SECURITY.md) cover release
+  history, supported versions and reporting.
 
 ## License
 

@@ -1,127 +1,136 @@
 # MB85RC Release Checklist
 
-Use this checklist before tagging and publishing a release.
+## Prepare and validate the release
 
-- Set the release version with `python scripts/generate_version.py set X.Y.Z`;
-  this synchronizes `library.json`, `idf_component.yml`, README library version,
-  Doxygen version/brief, and generated `Version.h`. Then update `CHANGELOG.md`,
-  the README published-tag wording, and `SECURITY.md` supported versions.
-- Regenerate and check `include/MB85RC/Version.h` with
-  `python scripts/generate_version.py` and
-  `python scripts/generate_version.py check`.
-- Check package/release metadata consistency with
-  `python tools/check_metadata_consistency.py`.
-- Run native tests: `.\scripts\pio.cmd test -e native`.
-- Run the exact Arduino reference builds with PlatformIO 6.1.19 and pioarduino
-  Espressif platform 55.03.311:
-  `.\scripts\pio.cmd run -e esp32s3dev` and
-  `.\scripts\pio.cmd run -e esp32s2dev`, then build the previous 54.03.20
-  stack with `.\scripts\pio.cmd run -e esp32s3dev_legacy_54`.
-- Run guard scripts: `python tools/hil_runner.py --parser-self-test`,
-  `python tools/test_hil_runner.py`,
-  `python tools/test_hil_health_snapshot.py`,
-  `python tools/check_core_timing_guard.py`,
-  `python tools/check_cli_contract.py`, and
-  `python tools/check_idf_example_contract.py`.
-- Preview the fixture plan without opening hardware:
-  `python tools/hil_runner.py --dry-run --port <PORT> --profile arduino --include-stress`.
-- Run the strict HIL against the fixture (omit `--dry-run`). Set every gate from
-  the fixture's own BOM and never relax one silently:
-  - identity: `--require-variant`, `--require-product-id`, `--require-capacity`
-  - framework: `--require-arduino-version`, `--require-idf-version`
-  - transport envelope: `--require-timeout-ms`, `--require-max-write-data`,
-    `--require-max-read-data`
-  - heap: `--heap-max-drop-bytes`, `--heap-min-free-bytes`
-  - soak: `--strict`, `--soak-duration-s`, `--soak-pacing-s`,
-    `--soak-max-consecutive-failures`
+- [ ] From the repository root, run `python scripts/generate_version.py set X.Y.Z`
+  with the release version. This updates `library.json`, `idf_component.yml`,
+  the README version, Doxygen metadata and `include/MB85RC/Version.h`.
+  Update `CHANGELOG.md` and review release references in `README.md` and
+  `SECURITY.md`.
+- [ ] Run the [contributor validation commands](../CONTRIBUTING.md),
+  including the generated version and metadata checks, guard scripts, native
+  tests and strict Doxygen build. Verify the maintained Markdown links.
+- [ ] Review docs and tests for single-callback operations, cooperative
+  requests and bounded polling, and whole-range maintenance work. Cover
+  deadlines, cancellation, partial or indeterminate writes and exactly-once
+  consumption of terminal results.
+- [ ] Run both builds in the [ESP-IDF port notes](IDF_PORT.md). CI covers
+  ESP-IDF 6.0.1 and 6.0.2 on both ESP32-S2 and ESP32-S3.
+- [ ] Build all three Arduino environments and validate the PlatformIO archive.
+  CI pins PlatformIO Core 6.1.19. The two current environments use pioarduino
+  55.03.311 and the legacy build checks compatibility with 54.03.20.
 
-  Run `python tools/hil_runner.py --help` for the complete flag list.
-- Retain the generated `.pio/hil` transcript, JSON, and Markdown results in
-  private storage with the fixture and exact firmware identity. These files can
-  contain original FRAM bytes. Publish only reviewed, redacted summaries; keep
-  raw evidence out of public release attachments and the library package.
-- Run package validation:
-  `.\scripts\pio.cmd pkg pack --output MB85RC.tar.gz`, then
-  `python tools/check_package_contents.py MB85RC.tar.gz`. Remove the generated
-  artifact after inspection.
-- Create the ignored output directory with
-  `New-Item -ItemType Directory -Force .pio/doxygen | Out-Null`, then run
-  `doxygen Doxyfile`. The strict configuration must complete with no
-  undocumented-public-API, parameter/return, or documentation warnings.
-  Generated output belongs in `.pio/doxygen/`, outside maintained docs.
-- Check maintained Markdown links and ensure `README.md`,
-  `CONTRIBUTING.md`, and `SECURITY.md` describe the same supported release and
-  validation commands.
-- Review GitHub Actions results, including pure ESP-IDF 6.0.1-floor and 6.0.2
-  compatibility builds for `esp32s2` and `esp32s3`.
-- Confirm public docs and tests cover all operation classes: one-callback
-  steady state; request-qualified multi-step polling with owner deadline,
-  cancel/timeout, partial/indeterminate effects, and exactly-once result; and
-  explicitly budgeted rare/maintenance whole-range work.
-- Confirm `git status --short`, `git diff --stat`, and `git diff --check` show
-  only intended release changes and no generated artifacts.
-- Tag the release only after PR CI is reviewed.
-- Treat the exact production BOM, immutable downstream dependency pin, target
-  firmware build, and hardware qualification as external release gates; never
-  infer them from native tests or generic-board examples.
+```powershell
+.\scripts\pio.cmd run -e esp32s3dev
+.\scripts\pio.cmd run -e esp32s2dev
+.\scripts\pio.cmd run -e esp32s3dev_legacy_54
+New-Item -ItemType Directory -Force .pio/package-validation | Out-Null
+.\scripts\pio.cmd pkg pack --output .pio/package-validation/MB85RC.tar.gz
+python tools/check_package_contents.py .pio/package-validation/MB85RC.tar.gz
+```
 
-## Hardware Qualification
+- [ ] Remove the test archive after inspection. Review `git status --short`,
+  `git diff --stat` and `git diff --check`
+  before committing. Exclude generated build output, fixture logs and archives.
 
-Keep each item pending until the board log, wiring, command output, commit, and
-result are captured for the release under test. A pass applies only to the
-tested revision, BOM, wiring, voltage, bus settings, framework, and firmware
-identity; do not project one fixture's result onto another configuration.
-Record the exact flashed build and require a clean, reproducible source revision
-for release qualification. An uncommitted working-tree run does not qualify a
-later commit merely because it contains similar changes.
+## Hardware qualification
 
-Production HIL must use strict mode, required variant/product/capacity gates,
-zero FAIL, zero UNKNOWN, final `READY` health, zero total driver failures, zero
-target resets/reconnects, and documented heap thresholds. The reference gates
-use a maximum heap drop of 1024 bytes and minimum free heap of 8192 bytes;
-record the rationale for board-specific changes.
+Record the board, BOM, wiring, supply, bus settings, framework, firmware build,
+immutable downstream dependency pin and clean source commit. Preserve the
+command output and results for that exact configuration. Repeat qualification
+when the tested configuration changes.
 
-The collector retains serial bytes as they arrive and validates complete memory
-payloads, diagnostic counters, restore results, and unique health snapshots.
-Each command sequence stops at its first failed result. A functional failure
-skips soak. Final diagnostics may still run after a payload failure with a
-valid, timely prompt. Use a finite `--timeout-s`. The response budget runs
-from the end of the command write through the read returning the complete
-prompt. A step override of zero allows no reads. Total `elapsed_s` also
-includes the write and host processing.
-Late or missing prompts, a short write or a serial failure stop further
-commands without automatic resynchronization or reconnect during collection.
-Native-IDF binary scratch is checked through hexadecimal reads and CRC; the
-plan omits ASCII text/string commands whose output could imitate CLI framing.
+**Both functional and soak plans write FRAM**, even without `--include-stress`.
+Use disposable test data or make and verify an independent backup first.
+Confirm that Arduino `selftest` and `rw_suite` skip all writes on a failed
+backup and that ESP-IDF rejects oversized commands without executing a prefix.
+Check the fixture identity before connecting the runner. It evaluates
+`--require-*` options after collection, so a mismatch cannot prevent writes.
 
-The maintained functional and soak plans require Device ID commands. Setting
-`--require-variant MB85RC16V` does not make them suitable for a no-ID device.
-Qualify that part with an explicit-variant build and a dedicated fixture plan
-that replaces Device ID steps with presence and memory checks, while retaining
-the applicable identity, bounds, integrity, and health requirements below.
+The supplied plans require Device ID. For MB85RC16V, build with an explicit
+variant and use a separate plan that substitutes presence and memory checks
+for Device ID and product ID checks. `--require-variant` only checks the
+observed variant.
 
-- [ ] Identity, addressing, and boundaries: cover every production variant and
-  strap, Device-ID `AUTO` selection where supported, explicit `MB85RC16V`
-  selection, wrong-address NACK, bank/address-bit transitions, exact-end access,
-  and bus-silent cross-capacity rejection.
-- [ ] Write protection: prove WP-low/open persistence and WP-high behavior with
-  readback verification; never infer persistence from write acknowledgement.
-- [ ] Disconnect/NACK recovery: exercise representative Device-ID and no-ID
-  variants, retain the original terminal error/commit evidence, recover in the
-  application-owned bus layer, and prove later owner work is admitted without a
-  blind replay of an indeterminate write.
-- [ ] Power interruption: exercise controlled power loss and brownout during
-  updates, then prove the application journal either selects a valid record or
-  rejects the torn one.
-- [ ] Shared bus: run with the production peer devices and serialization policy,
-  including peer failure and owner-directed bus recovery.
-- [ ] High-speed and Sleep: validate entry, 3.4 MHz electrical operation, STOP
-  exit behavior, Sleep current, wake stimulus, and `tREC` on each production
-  HS/Sleep-capable variant (`MB85RC64TA`, `MB85RC512T`, `MB85RC1MT`); also prove
-  unsupported variants reject these requests without bus traffic.
-- [ ] Native ESP-IDF hardware: flash the pure-IDF diagnostic on both ESP32-S2
-  and ESP32-S3 production targets and run identity, settings, memory/restore,
-  staged-transfer, typed-codec, and heap checks without Arduino compatibility.
-- [ ] Soak: run the approved duration and stress mix on each production BOM
-  variant, preserve the scratch/full-chip integrity contract, and record command
-  counts, health, heap, resets/reconnects, supply, and temperature.
+### Run the fixture
+
+Preview the functional, soak and final commands without opening a serial port.
+Use the profile that matches the firmware. The duration below only enables
+the soak preview.
+
+```powershell
+python tools/hil_runner.py --dry-run --port PREVIEW --profile arduino --include-stress --soak-duration-s 1
+python tools/hil_runner.py --dry-run --port PREVIEW --profile idf --include-stress --soak-duration-s 1
+```
+
+A live run requires pySerial. Replace `PREVIEW` with the fixture port and
+the one-second preview with the approved soak duration. Add `--strict` and
+the applicable options below before removing `--dry-run`. Run
+`python tools/hil_runner.py --help` for all options.
+
+| Check | Options |
+| --- | --- |
+| Identity and capacity in bytes | `--require-variant`, `--require-product-id`, `--require-capacity` |
+| Framework versions | `--require-idf-version` for both profiles, plus `--require-arduino-version` for Arduino |
+| Transaction timeout and data limits | `--require-timeout-ms`, `--require-max-write-data`, `--require-max-read-data` |
+| Heap thresholds | `--heap-max-drop-bytes 1024`, `--heap-min-free-bytes 8192` or documented fixture-specific limits |
+| Soak duration and pacing | Set a positive `--soak-duration-s` and the approved `--soak-pacing-s`. The default skips soak. |
+
+Require strict and soak results of `PASS`, zero `FAIL` or `UNKNOWN` results,
+final `READY` health, zero consecutive and total driver failures and no runtime
+resets or reconnects. Check command counts and verify scratch and full-chip
+integrity against the fixture baseline.
+
+The runner records incoming serial text and checks complete memory payloads,
+counters, restore results and health snapshots. Each sequence stops on its
+first unsuccessful result. A functional failure skips soak. Final diagnostics
+can still run if the prompt was timely and unambiguous. Late or missing
+prompts, short writes and serial failures stop further commands. The IDF plan
+uses hex and CRC checks to avoid interpreting binary data as console prompts.
+
+Use a finite `--timeout-s`. Some commands override the default. Timing starts
+after the command write and ends when the read returns a complete prompt.
+Total `elapsed_s` also includes the write and host processing.
+
+The legacy `--idle-timeout-s` value is only recorded in JSON. A positive
+`--soak-max-consecutive-failures` value still stops at the first failure.
+Leave it at the default. A nonpositive value fails even a passing first step.
+
+Keep the `.pio/hil` transcript, JSON and Markdown results private. They can
+contain original FRAM bytes. Use unique `--transcript-path`, `--json-path`
+and `--markdown-path` values for repeat runs on the same port and date.
+Publish only reviewed, redacted summaries.
+
+### Verify on each production configuration
+
+- [ ] Cover every variant and strap, `AUTO` where supported, explicit
+  MB85RC16V selection, wrong-address NACK, bank transitions, exact-end access
+  and rejection of cross-capacity ranges without bus traffic.
+- [ ] Verify persistence with WP low or open and protection with WP high by
+  reading the data back.
+- [ ] Disconnect representative parts with and without Device ID. Record the
+  terminal error and write effect, recover the bus in the application and
+  admit later work without blindly replaying an indeterminate write.
+- [ ] Exercise power loss and brownout during updates. Verify that the
+  application journal selects a valid record or rejects a torn one.
+- [ ] Exercise shared-bus serialization, peer failure and owner-directed
+  recovery with the production peer devices.
+- [ ] For MB85RC64TA, MB85RC512T and MB85RC1MT, measure HS entry, 3.4 MHz
+  operation, STOP exit, Sleep current, wake stimulus and `tREC`. The native
+  diagnostic stays at 400 kHz. Verify that unsupported variants reject HS
+  enablement and Sleep requests without bus traffic.
+- [ ] Flash the native ESP-IDF diagnostic on ESP32-S2 and ESP32-S3. Check
+  identity, settings, memory restoration, staged transfers, typed values
+  and heap usage.
+- [ ] Run the approved soak duration and stress mix on each production
+  variant. Record supply and temperature alongside the results.
+
+## Tag and publish
+
+- [ ] Confirm full CI passed for every commit pushed for the release and the
+  exact commit to tag. Resolve failures at their cause, push the fixes and
+  verify the new runs before tagging.
+- [ ] Push the `vX.Y.Z` tag and confirm its own CI run passes before
+  publishing. If it fails, fix the cause, verify the fixed commit, move the
+  unpublished tag and check its new run. Report each failed run with its
+  cause and fixing commit.
