@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -830,6 +831,8 @@ class SerialSession:
     def read_until_prompt(self, timeout_s: float | None = None) -> tuple[str, bool, bool]:
         """Return received text, prompt validity and timely completion."""
         timeout = self.timeout_s if timeout_s is None else timeout_s
+        if not math.isfinite(timeout):
+            timeout = 0.0
         deadline = time.monotonic() + timeout
         chunks: list[str] = []
         size = 0
@@ -933,7 +936,8 @@ def run_steps(
 ) -> list[StepResult]:
     results: list[StepResult] = []
     for step in steps:
-        capture = session.command(step.command, step.timeout_s or default_timeout_s)
+        timeout = default_timeout_s if step.timeout_s is None else step.timeout_s
+        capture = session.command(step.command, timeout)
         update_observations(observations, capture.output, count_resets=True)
         observations.serial_reconnect_count = session.reconnect_count
         observations.serial_framing_sync_count = session.framing_sync_count
@@ -979,7 +983,8 @@ def run_soak(
     while time.monotonic() < deadline:
         step = steps[index % len(steps)]
         index += 1
-        capture = session.command(step.command, step.timeout_s or default_timeout_s)
+        timeout = default_timeout_s if step.timeout_s is None else step.timeout_s
+        capture = session.command(step.command, timeout)
         output = capture.output
         elapsed = capture.elapsed_s
         update_observations(observations, output, count_resets=True)
@@ -1657,6 +1662,9 @@ def main(argv: list[str]) -> int:
         return parser_self_test()
     if not args.port:
         print("HIL runner requires --port unless --parser-self-test is used")
+        return 2
+    if not math.isfinite(args.timeout_s):
+        print("HIL runner requires a finite --timeout-s")
         return 2
 
     transcript_path, json_path, markdown_path = default_artifact_paths(args.port)

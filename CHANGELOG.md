@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the driver's `AWAKE` state before checking the device.
 - Fail HIL steps when a blocking serial read returns the prompt after the
   response deadline. Keep the late response in the transcript and stop sending
-  commands.
+  commands. Reject nonfinite timeouts and honor zero-length step budgets.
 - Preserve the address, callbacks and other settings when passing the driver's
   own `getConfig()` reference to `bind()` or `begin()`.
 - Stop recompiling the Arduino framework on every PlatformIO build.

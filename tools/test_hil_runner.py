@@ -186,6 +186,34 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(results[0].status, 'FAIL')
         self.assertEqual(self.port.read_timeouts, [])
 
+    def test_zero_step_budget_does_not_use_default(self):
+        step = replace(self.probe, timeout_s=0)
+        results = runner.run_steps(self.obj, [step], .1, runner.Observations())
+        self.assertEqual(results[0].status, 'FAIL')
+        self.assertEqual(self.port.read_timeouts, [])
+
+    def test_zero_soak_step_budget_does_not_use_default(self):
+        step = replace(self.probe, timeout_s=0)
+        with patch.object(runner, 'make_soak_steps', return_value=[step]):
+            summary, results = runner.run_soak(
+                self.obj, 'arduino', .01, 1, 0, .1, 1, runner.Observations())
+        self.assertEqual(summary.status, 'FAIL')
+        self.assertEqual(results[0].status, 'FAIL')
+        self.assertEqual(self.port.read_timeouts, [])
+
+    def test_infinite_override_fails_closed_without_reading(self):
+        capture = self.obj.command(self.probe.command, float('inf'))
+        self.assertFalse(capture.completed_within_deadline)
+        self.assertTrue(self.obj.framing_lost)
+        self.assertEqual(self.port.read_timeouts, [])
+
+    def test_nonfinite_cli_budget_rejected_before_opening_port(self):
+        for value in ('inf', '1e999', 'nan'):
+            with (self.subTest(value=value), patch.object(runner, 'SerialSession') as open_session,
+                  patch('builtins.print')):
+                self.assertEqual(runner.main(['--port', 'fake', '--timeout-s', value]), 2)
+                open_session.assert_not_called()
+
     def test_ambiguous_prompt_and_reset_stop_commands(self):
         for data in (b'Status: OK\n> \n> ', b'ESP-ROM: reset\nStatus: OK\n> '):
             with self.subTest(data=data):
@@ -232,6 +260,18 @@ class DeadlineTests(unittest.TestCase):
         self.assertIn('deadline', report['soak_results'][0]['notes'])
         self.assertEqual(report['soak_summary']['status'], 'FAIL')
         self.assertEqual(self.port.writes, [b'probe\n', b'probe\n'])
+
+    def test_late_final_driver_prompt_skips_heap(self):
+        self.port.chunks[0] = HEALTHY_SNAPSHOT.removesuffix('> ').encode()
+        rc, report = self.run_plan([b'> ', b'Status: OK\n> ', b'Status: OK\n> '])
+        self.assertEqual(rc, 1)
+        probe, drv = report['functional_results']
+        self.assertEqual(probe['status'], 'PASS')
+        self.assertEqual(report['soak_summary']['status'], 'PASS')
+        self.assertEqual(drv['test_id'], 'FINAL-DRV')
+        self.assertEqual(drv['status'], 'FAIL')
+        self.assertIn('deadline', drv['notes'])
+        self.assertEqual(self.port.writes, [b'probe\n', b'probe\n', b'drv\n'])
 
     def test_framed_payload_failure_still_allows_final_diagnostics(self):
         rc, report = self.run_plan([b'> ', b'unexpected payload\n> ', HEALTHY_SNAPSHOT.encode(),
