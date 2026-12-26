@@ -1,57 +1,188 @@
 # MB85RC functional bug audit
 
-2026-12-25 · [`main` at `cd95adaf59a9`](https://github.com/janhavelka/MB85RC/commit/cd95adaf59a9516689ed4b5e51c4497fe605f685)
+**Three findings remain open on `main`.** Two affect the driver and one affects
+the host test runner. Host probes reproduced all three with simulated
+inputs. No hardware was exercised. The [12 older findings](#older-audits) are
+excluded from this list.
 
-**3 confirmed functional bugs.**
+| ID | Verdict | Severity | What can go wrong |
+| --- | --- | --- | --- |
+| 1 | Narrowed | Low | The wake gate can admit I/O early if the caller relies on it alone. |
+| 2 | Confirmed | Medium | A late serial prompt can give a hardware-in-the-loop (HIL) step a false pass. |
+| 3 | Confirmed | Medium | Rebinding from the same instance's cached configuration can report success with no usable transport. |
 
-## Scope and evidence
+The [2026-12-25 audit][original] examined [`cd95ada`][baseline]. The 2026-12-26
+review checked [`5193f22`][review]. Only this report and `AGENTS.md` changed
+between those revisions. Severity reflects the observed impact and whether
+callers following the documented contract are exposed.
 
-Core lifecycle, variant selection, address encoding and range checks, synchronous and cooperative transfer operations, current-address tracking, write effect mapping, native and Wire transport adapters, and HIL command deadline classification.
+## 1. The millisecond wake gate can open early
 
-Compiled and ran a focused C++17 probe with the unmodified driver and fake callbacks. Wake completed at 10999 us with tREC of 400 us, and an addressed read at 11000 us returned OK and invoked the transport. Reviewed the ESP-IDF v6.0.2 default 100 Hz FreeRTOS tick and integer-truncating pdMS_TO_TICKS implementation. A device-free Python fake serial port with a 100 ms response limit returned its prompt at 120 ms and received a PASS verdict. Other reviewed paths were checked statically against contracts and existing tests. No hardware was operated. A separate C++17 rebind probe returned success with address 0x50 and both transfer callbacks null after originally binding at 0x52.
+**Narrowed to the timing guarantee.** The [wake contract][wake-api] promises a
+conservative deadline when `nowMs` is supplied. It also requires the application
+to wait at least `sleepRecoveryUs()` before access. Callers that observe this
+wait avoid early I/O. Without a clock, immediate `AWAKE` is intentional.
 
-The native Unity test binary passed all 186 tests with none ignored. It was built directly from the driver and test sources with MinGW GCC 15.1 on Windows.
+After a successful `enterSleep()` and wake stimulus, [`wake()`][wake] rounds the
+duration up to milliseconds and adds it to a timestamp that can round down.
+Both `tick()` and the [I/O guard][guard] can advance the state at that deadline.
+With a fake MB85RC64TA and `nowMs = floor(timeUs / 1000)`, the C++17 probe gave
+these results.
 
-[`src/MB85RC.cpp:135-245`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L135-L245) · [`src/MB85RC.cpp:402-490`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L402-L490) · [`src/MB85RC.cpp:674-813`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L674-L813) · [`src/MB85RC.cpp:820-948`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L820-L948) · [`src/MB85RC.cpp:1005-1155`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L1005-L1155) · [`src/MB85RC.cpp:1227-1331`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L1227-L1331) · [`src/MB85RC.cpp:1449-1516`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L1449-L1516) · [`src/MB85RC.cpp:1547-1805`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L1547-L1805) · [`src/MB85RC.cpp:1950-2014`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L1950-L2014) · [`examples/common/I2cTransport.h:193-332`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/common/I2cTransport.h#L193-L332) · [`examples/espidf_basic/main/main.cpp:54-55`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/espidf_basic/main/main.cpp#L54-L55) · [`examples/espidf_basic/main/main.cpp:751-770`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/espidf_basic/main/main.cpp#L751-L770) · [`tools/hil_runner.py:830-891`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L830-L891)
+| Wake callback returned | Configured wait | First admitted read | Elapsed |
+| ---: | ---: | ---: | ---: |
+| 10,000 µs | 400 µs | 11,000 µs | 1,000 µs |
+| 10,999 µs | 400 µs | 11,000 µs | 1 µs |
+| 10,999 µs | 1,500 µs | 12,000 µs | 1,001 µs |
 
-## 1. Sleep recovery gate can open one microsecond after wake
+Before the deadline, `readByte()` returned `BUSY` with zero read callbacks.
+At the deadline it returned `OK` with one callback, with or without an explicit
+`tick()`. MB85RC512T and MB85RC1MT showed the same behavior.
+The [existing tests][wake-tests] advance whole milliseconds.
 
-**Medium severity.** With the clock hook enabled, the documented conservative deadline can open before the recovery interval expires. A caller that independently waits the full `sleepRecoveryUs()` avoids early access.
+According to the [MB85RC64TA datasheet, DS501-00044-5v1-E][sheet], recovery
+starts at the ninth rising clock edge (p. 11, “Exit from Sleep mode”). Its timing table lists
+400 µs as the **maximum** recovery time (p. 18, `tREC`). The 1 µs figure measures
+simulated time since callback return. Actual bus timing and device behavior
+remain unmeasured.
 
-[`src/MB85RC.cpp:484-490`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L484-L490) · [`src/MB85RC.cpp:2069-2093`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L2069-L2093) · [`include/MB85RC/MB85RC.h:421-429`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/MB85RC.h#L421-L429) · [`examples/espidf_basic/main/main.cpp:54-55`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/espidf_basic/main/main.cpp#L54-L55) · [`examples/espidf_basic/main/main.cpp:760-766`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/espidf_basic/main/main.cpp#L760-L766) · [`include/MB85RC/CommandTable.h:64`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/CommandTable.h#L64) · [`include/MB85RC/CommandTable.h:201`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/CommandTable.h#L201)
+The [native `sleep wake` command][cli] requests a 1 ms delay. With ESP-IDF
+v6.0.2's [100 Hz default][hz], [tick conversion][ticks] yields zero and
+[`vTaskDelay(0)`][yield] only requests rescheduling. Printing and scheduling
+can consume time, so the actual interval is unknown. [Startup and reset][reset]
+use a separate microsecond delay.
 
-**Reproduction** Bind MB85RC64TA with a nowMs hook that truncates microseconds to milliseconds. Complete wake at 10999 us, then call tick and readByte at 11000 us. The native CLI also uses vTaskDelay(pdMS_TO_TICKS(1)), which evaluates to zero ticks under the ESP-IDF default 100 Hz tick rate.
+**Follow-up.** Account for the lost fraction of a millisecond in the core.
+Have the native command wait for both the configured interval and the end
+of `WAKING` before `recover()`. Test both sides of a millisecond boundary,
+a longer configured wait and [counter rollover][wrap].
 
-**Observed behavior** The core promises a conservative wake deadline but its rounded duration is added to a truncated timestamp. The probe returned OK, AWAKE and one read callback after only 1 us of a required 400 us recovery interval. In the native example, a zero-tick wait does not guarantee tREC. Actual elapsed time also depends on status printing and scheduling. The API separately requires the application to observe `sleepRecoveryUs()`.
+## 2. A serial read can complete a HIL step after its response deadline
 
-**Recommended fix** Include the timestamp quantization margin in the wake deadline. Make the native CLI wait through the configured recovery interval and the core deadline before attempting recover. Use elapsed microsecond timing or an explicitly rounded scheduler wait.
+**Confirmed in host capture.** [`read_until_prompt()`][read] checks the time
+before each blocking read. A read started within the budget can supply the
+final prompt byte after the deadline. [`command()`][command] then sets both
+`prompt_detected` and `completed_within_deadline` from the same framing result.
 
-**Regression test** Drive wake with a truncated millisecond hook just before a tick boundary. Assert that no memory callback is admitted before tREC. Cover a non-default recovery duration, clock rollover, and native CLI waiting with a 100 Hz tick rate.
+A fake monotonic clock and serial port replayed [HIL-009 `probe`][probe] through
+[`run_steps()`][steps] with a 100 ms response limit and an instantaneous write.
+By 80 ms the reader had received `Status: OK`, a newline and the prompt
+marker `>`. Only the arrival of the final space changed.
 
-## 2. HIL runner passes commands that exceed their response timeout
+| Final space | Prompt detected | Within deadline as recorded | Verdict |
+| --- | --- | --- | --- |
+| 90 ms | Yes | Yes | PASS |
+| 120 ms | Yes | Yes | **PASS, should fail** |
+| Missing | No | No | FAIL |
 
-**Medium severity.** A host replay accepted a prompt at 120 ms against a 100 ms response limit. The problem affects the reliability of the test verdict.
+The late byte arrived 40 ms into a read with a [50 ms serial timeout][serial].
+Feeding the same late response to [`classify()`][classify] with the deadline
+flag cleared correctly produced `FAIL`. The response budget starts after the
+write. A control with a 40 ms write and a 90 ms response correctly passed.
+Total `elapsed_s` alone cannot establish a late response. The replay provides
+no evidence of an I2C timeout or a false pass in a past hardware run.
 
-[`tools/hil_runner.py:771-778`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L771-L778) · [`tools/hil_runner.py:830-859`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L830-L859) · [`tools/hil_runner.py:867-891`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L867-L891) · [`tools/hil_runner.py:398-411`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L398-L411) · [`tools/test_hil_runner.py:125-136`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/test_hil_runner.py#L125-L136)
+**Follow-up.** Capture the monotonic time immediately on read return, before
+transcript processing. Bound the read by the remaining response budget and
+keep prompt detection independent of timeliness. Add the late case alongside
+the [existing incomplete and complete response tests][hil-tests].
 
-**Reproduction** Use a 100 ms command timeout and a fake serial reader returning data at 40 ms intervals. Return a valid success response ending in a prompt on the third read at 120 ms.
+## 3. Rebinding from the same device's `getConfig()` clears its callbacks
 
-**Observed behavior** read_until_prompt checks time before the blocking read and accepts the late prompt without checking elapsed time. command assigns both completion flags from that prompt result, so the classifier returns PASS even when measured elapsed time is 120 ms against a 100 ms bound.
+**Confirmed for an aliased input.** [`getConfig()`][getter] returns a reference
+to the stored configuration. [`bind()`][bind] validates that reference and
+selects the variant, then resets the same object before copying from it.
+The [API][bind-api] allows rebinding when no job or terminal result is pending
+and promises a valid passive binding on success.
 
-**Recommended fix** Check the response deadline immediately after each read, and cap blocking reads to the time remaining. Preserve the observed prompt separately from the deadline verdict.
+Each case started with a fresh MB85RC64TA binding at `0x52`, working read,
+write and Device ID callbacks, and no pending transfer or result.
 
-**Regression test** Use a fake monotonic clock and fake serial reads. Assert FAIL and completed_within_deadline false when a valid prompt arrives after the deadline.
+| Call | Return | Cached address | Subsequent read and write at offset 0 |
+| --- | --- | --- | --- |
+| `dev.bind(dev.getConfig())` | `OK` | `0x50` | Both return `INVALID_CONFIG` |
+| `dev.begin(dev.getConfig())` | `UNSUPPORTED` | `0x50` | Both return `INVALID_CONFIG` |
+| `dev.bind(copy)` | `OK` | `0x52` | Both succeed |
+| `dev.begin(copy)` | `OK` | `0x52` | Both succeed |
 
-## 3. Rebinding from getConfig silently discards the transport
+Both direct calls left the device initialized with default configuration,
+including null callbacks. Only `bind()` reported success. `begin()`
+subsequently attempted identification and reported the missing special
+callback. The [callback checks][callbacks] stopped the read and write before
+any bus traffic. The change to `0x50` did not send data to another address.
 
-**Medium severity.** The host recheck returned success with both callbacks cleared. Later addressed reads detect the missing callback and fail. Rebinding with a separate configuration copy avoids the alias.
+**Workaround and follow-up.** Take a value copy with `auto copy = dev.getConfig()`
+before rebinding. Remove the redundant reset of `_config` in `bind()` or
+snapshot the input before modifying it. Test both entry points with a valid
+Device ID response. The [rejected rebind test][rejected] uses a separate
+invalid object and misses this case.
 
-[`src/MB85RC.cpp:135-149`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L135-L149) · [`src/MB85RC.cpp:204-231`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L204-L231) · [`include/MB85RC/MB85RC.h:335`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/MB85RC.h#L335)
+## Older audits
 
-**Reproduction** Bind an MB85RC64TA at 0x52 with valid I2C callbacks and no pending job. Call dev.bind(dev.getConfig()) and inspect the resulting configuration.
+The [industry readiness][industry] and [time ownership][time] reports remain on
+the older audit branch at `bebad8a`. The table assesses each finding against
+the reviewed `main` revision. A resolved finding may have been valid when filed.
 
-**Observed behavior** The call returns success, but the address changes to 0x50 and both the write and write-read callbacks are null. The getter returns a reference to the stored configuration. Clearing that object after validation also clears the input that bind then tries to copy.
+| ID | Disposition | Evidence |
+| --- | --- | --- |
+| H1 | Resolved in CI | The [ESP-IDF job][matrix] builds S2 and S3 with v6.0.1 and v6.0.2. A missing local `idf.py` showed a tooling gap. |
+| H2 | Reporting gap addressed | [Detailed writes and fills][writes] expose the accepted prefix and uncertain effects. Multi-chunk operations remain non-atomic and acceptance alone cannot establish persistence. |
+| M1 | Documented hardware limitation | The [write contract][writes] distinguishes bus acceptance from persistence with WP asserted. [Tests][wp] cover unchanged data and readback failure. |
+| M2 | Resolved | The [driver class][copy] deletes copy and move operations. [Compile-time tests][copy-tests] enforce all four restrictions. |
+| M3 | Overstated | The [diagnostic console][console] blocks on input. No periodic bus work depends on `tick()`, and the [I/O guard][guard] also checks wake expiry. Finding 1 concerns the deadline calculation. |
+| L1 | Documented cost | [Current-address reads][current] intentionally use one callback per byte. The [test][count] checks the count and the API recommends `read()` for bulk access. |
+| L2 | Resolved | The [workflow][contract] now runs the IDF contract check directly. The [old CLI check][indirect] already invoked it indirectly. |
+| F-1 | Overstated and obsolete | Only [the old verbose printer][verbose] subtracted driver timestamps from `millis()`. The [monitor][monitor] subtracted its own log time and [capture][capture] only stored a timestamp. The helper is absent from `main`. |
+| F-2 | Documentation only | The [IDF clock conversion][clock] implements the [32-bit millisecond contract][clock-api]. The [port notes][port] explain the conversion. A local comment on the 49.7-day wrap remains optional. |
+| F-3 | Partly valid documentation suggestion | The [getters][getters] identify the source and zero fallback. [`NowMsFn`][clock-api] covers rollover. An elapsed-time example is still absent from the getters. |
+| F-4 | Obsolete | The unused [snapshot timestamp][capture] belonged to the removed `HealthDiag.h` helper. Its assignment alone performed no elapsed-time calculation. |
+| F-5 | Hypothetical | [Arduino health reporting][health] reads `millis()`. The [configured hook][assign] also [returns `millis()`][arduino-clock]. |
 
-**Recommended fix** Copy the supplied configuration into a local value before modifying the stored configuration. Use the same validated copy for the entire binding.
-
-**Regression test** Rebind from the getter with a non-default address and fake callbacks. Verify all fields survive and an addressed read reaches the original callback at 0x52. Repeat through begin.
+[original]: https://github.com/janhavelka/MB85RC/blob/3bf0eb6914f45f86ab8aa2c94120daadd250b113/docs/functional-audit-2026-12-25.md
+[baseline]: https://github.com/janhavelka/MB85RC/commit/cd95adaf59a9516689ed4b5e51c4497fe605f685
+[review]: https://github.com/janhavelka/MB85RC/commit/5193f22251163ba35f909ea8cc547afefe454d50
+[wake-api]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/MB85RC.h#L421-L431
+[wake]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/src/MB85RC.cpp#L444-L490
+[guard]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/src/MB85RC.cpp#L2069-L2093
+[wake-tests]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/test/test_basic.cpp#L4102-L4118
+[sheet]: reference-pdfs/MB85RC64TA-DS5v1-E.pdf
+[cli]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/espidf_basic/main/main.cpp#L760-L766
+[hz]: https://github.com/espressif/esp-idf/blob/v6.0.2/components/freertos/Kconfig#L27-L34
+[ticks]: https://github.com/espressif/esp-idf/blob/v6.0.2/components/freertos/FreeRTOS-Kernel/include/freertos/projdefs.h#L39-L44
+[yield]: https://github.com/espressif/esp-idf/blob/v6.0.2/components/freertos/FreeRTOS-Kernel/tasks.c#L1425-L1459
+[reset]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/espidf_basic/main/main.cpp#L611-L638
+[wrap]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/test/test_basic.cpp#L6070-L6086
+[read]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/hil_runner.py#L830-L859
+[command]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/hil_runner.py#L867-L891
+[probe]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/hil_runner.py#L586-L587
+[steps]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/hil_runner.py#L903-L926
+[serial]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/hil_runner.py#L771-L779
+[classify]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/hil_runner.py#L395-L412
+[hil-tests]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/tools/test_hil_runner.py#L124-L155
+[getter]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/MB85RC.h#L333-L335
+[bind]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/src/MB85RC.cpp#L135-L245
+[bind-api]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/MB85RC.h#L239-L263
+[callbacks]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/src/MB85RC.cpp#L1348-L1398
+[rejected]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/test/test_basic.cpp#L1297-L1323
+[industry]: https://github.com/janhavelka/MB85RC/blob/bebad8a0f832b8bf9a4dce63239fe82795d6d819/docs/MB85RC_IDF_MERGED_INDUSTRY_READINESS_AUDIT.md
+[time]: https://github.com/janhavelka/MB85RC/blob/bebad8a0f832b8bf9a4dce63239fe82795d6d819/docs/time_ownership_audit.md
+[matrix]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/.github/workflows/ci.yml#L96-L123
+[writes]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/README.md#L313-L334
+[wp]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/test/test_basic.cpp#L2327-L2396
+[copy]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/MB85RC.h#L227-L233
+[copy-tests]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/test/test_public_contracts.cpp#L9-L16
+[console]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/espidf_basic/main/main.cpp#L1546-L1565
+[current]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/MB85RC.h#L665-L677
+[count]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/test/test_basic.cpp#L3449-L3468
+[contract]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/.github/workflows/ci.yml#L149-L153
+[indirect]: https://github.com/janhavelka/MB85RC/blob/bebad8a0f832b8bf9a4dce63239fe82795d6d819/tools/check_cli_contract.py#L169-L173
+[verbose]: https://github.com/janhavelka/MB85RC/blob/bebad8a0f832b8bf9a4dce63239fe82795d6d819/examples/common/HealthDiag.h#L114-L158
+[monitor]: https://github.com/janhavelka/MB85RC/blob/bebad8a0f832b8bf9a4dce63239fe82795d6d819/examples/common/HealthDiag.h#L264-L286
+[capture]: https://github.com/janhavelka/MB85RC/blob/bebad8a0f832b8bf9a4dce63239fe82795d6d819/examples/common/HealthDiag.h#L177-L191
+[clock]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/espidf_basic/main/main.cpp#L54-L56
+[clock-api]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/Config.h#L207-L213
+[port]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/docs/IDF_PORT.md#L132-L134
+[getters]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/include/MB85RC/MB85RC.h#L454-L460
+[health]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/01_basic_bringup_cli/main.cpp#L172-L223
+[arduino-clock]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/01_basic_bringup_cli/main.cpp#L66-L68
+[assign]: https://github.com/janhavelka/MB85RC/blob/5193f22251163ba35f909ea8cc547afefe454d50/examples/01_basic_bringup_cli/main.cpp#L1894
