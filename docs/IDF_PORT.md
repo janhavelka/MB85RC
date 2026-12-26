@@ -93,6 +93,12 @@ therefore maps an invalid-response/not-found result to
 `WriteCommit::INDETERMINATE` once a memory write was issued;
 it never upgrades that outcome to `NOT_COMMITTED` or encourages a blind retry.
 
+After a successful `sleep wake`, the native CLI waits one scheduler tick at
+a time and samples `esp_timer_get_time()` to refresh the driver's wake state.
+It calls `recover()` once both the configured microsecond wait has elapsed
+and the driver reports `AWAKE`. The first tick can arrive almost immediately.
+If the clock stalls, a bounded wait returns `TIMEOUT` without attempting recovery.
+
 Startup and `iface_reset` clear cached driver state before initializing the
 interface. Once the bus is usable, the example sends an address-only wake and
 waits at least the configured/datasheet recovery time before binding and checking

@@ -28,7 +28,7 @@ enum class DriverState : uint8_t {
 enum class SleepState : uint8_t {
   AWAKE = 0,  ///< Normal access is allowed.
   ASLEEP = 1, ///< Sleep command accepted; call wake()/wakeFromSleep().
-  WAKING = 2, ///< Wake stimulus sent; wait tREC and call tick().
+  WAKING = 2, ///< Wake stimulus sent. Call tick() at the wake deadline.
   UNKNOWN = 3 ///< Sleep/wake effect is ambiguous; call wake() to reconcile.
 };
 
@@ -89,7 +89,7 @@ struct SettingsSnapshot {
   bool sleepModeSupported = false; ///< True when active variant documents Sleep mode.
   SleepState sleepState = SleepState::AWAKE; ///< Current tracked Sleep state.
   uint32_t sleepWakeReadyMs = 0;   ///< Millisecond deadline for WAKING -> AWAKE.
-  uint16_t sleepRecoveryUs = 0;    ///< Datasheet tREC contract for active variant.
+  uint16_t sleepRecoveryUs = 0;    ///< Effective wake recovery interval before clock rounding.
   bool currentAddressKnown = false; ///< True after a successful memory access seeds the pointer; false after conservative invalidation.
   uint32_t currentAddress = 0;    ///< Next byte address for Current Address Read; usable only when currentAddressKnown is true.
 };
@@ -406,8 +406,9 @@ public:
   /// @return Current Sleep power-state tracked by the driver.
   SleepState sleepState() const { return _sleepState; }
 
-  /// Get the active variant's Sleep recovery time contract.
-  /// @return tREC in microseconds, or 0 when Sleep is unsupported.
+  /// Get the recovery interval before rounding for the millisecond wake gate.
+  /// @return Configured microseconds or the variant tREC when set to zero.
+  /// Returns 0 when Sleep is unsupported.
   uint16_t sleepRecoveryUs() const;
 
   /// Send the active variant's Sleep entry sequence.
@@ -421,11 +422,11 @@ public:
 
   /// Send the wake stimulus for a sleeping device.
   ///
-  /// With a `Config::nowMs` hook the driver enters WAKING and records a
-  /// conservative millisecond deadline derived from the datasheet tREC; call
-  /// tick() after that interval to transition back to AWAKE. Without a time
-  /// hook the driver cannot measure tREC, so it reports AWAKE immediately and
-  /// enforcing the recovery interval is entirely the caller's responsibility.
+  /// With a `Config::nowMs` hook the driver enters WAKING after the stimulus.
+  /// It rounds sleepRecoveryUs() up to whole milliseconds and adds one for
+  /// clock truncation (2 ms by default). Call tick() at or after the recorded
+  /// deadline to transition back to AWAKE. Without a time hook the driver
+  /// reports AWAKE immediately and the caller enforces the interval alone.
   /// The application must always allow at least sleepRecoveryUs() before
   /// access. No delay is inserted by the core.
   /// @return Status::Ok() when the wake stimulus is accepted.

@@ -295,10 +295,14 @@ the Examples section.
 Sleep entry is emitted through `Config::i2cSpecial` as `F8h` plus the active
 device address word, repeated START, then `86h`. On success the driver marks the
 device asleep and invalidates current-address tracking. `wake()` sends the wake
-stimulus, then the application must wait `tREC >= 400 us` before access or
-`recover()`. With `Config::nowMs` supplied, the core records a conservative
-millisecond wake gate; otherwise the caller owns that wait and the driver reports
-`AWAKE` immediately. The core inserts no hidden delay. An unspecified NACK,
+stimulus, then the application must wait at least `sleepRecoveryUs()` (400 us
+by default) before access or `recover()`. With `Config::nowMs` supplied, the
+driver also gates I/O until the rounded-up recovery interval plus one more
+millisecond has passed on that clock. This gives a 2 ms default gate even
+when the next clock boundary follows wake immediately. Use `tick()` with the
+same clock to refresh the state. Without a clock the driver reports `AWAKE`
+immediately and the application enforces the wait alone.
+The core inserts no hidden delay. An unspecified NACK,
 timeout, bus/I/O error, or malformed completion during Sleep entry can leave the
 hardware effect ambiguous; the driver then reports
 `SleepState::UNKNOWN`, blocks normal I2C, and requires an explicit `wake()`.

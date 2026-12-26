@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Account for millisecond clock truncation after Sleep wake. The default gate
+  is now 2 ms. The native ESP-IDF CLI waits for both the recovery interval
+  and the driver's `AWAKE` state before checking the device.
 - Fail HIL steps when a blocking serial read returns the prompt after the
   response deadline. Keep the late response in the transcript and stop sending
   commands.

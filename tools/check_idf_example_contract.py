@@ -77,7 +77,6 @@ REQUIRED_MODE_TOKENS = [
     "I2cSpecialOp::WAKE_FROM_SLEEP",
     "HIGH_SPEED_MASTER_CODE_DEFAULT",
     "SLEEP_ENTRY_COMMAND",
-    "SLEEP_RECOVERY_MS",
     "Hardware validation: not claimed by this diagnostic",
 ]
 
@@ -133,6 +132,23 @@ def main() -> int:
     for token in REQUIRED_MODE_TOKENS:
         if token not in text:
             fail(f"HS/Sleep native token missing: {token}")
+    # Native tests exercise the helper with a fake clock. Check that the CLI
+    # uses it with the real clock and a nonzero wait instead of a direct recover.
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.DOTALL)
+    wake = re.search(
+        r'if\s*\(strcmp\(full,\s*"sleep wake"\)\s*==\s*0\)\s*\{(.*?)\breturn\s*;',
+        code, re.DOTALL,
+    )
+    wake_code = wake.group(1) if wake else ""
+    if not re.search(
+        r"\bdiagnostic::recoverAfterWake\s*\(\s*gFram\s*,\s*\w+\s*,\s*esp_timer_get_time\s*,",
+        wake_code,
+    ):
+        fail("sleep wake must use recoverAfterWake with the ESP timer")
+    if not re.search(r"\bvTaskDelay\s*\(\s*1[Uu]?\s*\)", wake_code):
+        fail("sleep wake must wait one tick per check")
+    if re.search(r"\bgFram\s*\.\s*recover\s*\(", wake_code):
+        fail("sleep wake must leave recovery to the helper")
     for token in MODE_CONTRACT_TOKENS:
         if token not in text:
             fail(f"ESP-IDF HS/Sleep diagnostic wording missing: {token}")

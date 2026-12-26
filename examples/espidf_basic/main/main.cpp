@@ -758,12 +758,12 @@ void handleSleepCommand(const char* full) {
     return;
   }
   if (strcmp(full, "sleep wake") == 0) {
-    MB85RC::Status st = gFram.wake();
-    printStatus("sleep wake", st);
-    if (st.ok()) {
-      vTaskDelay(pdMS_TO_TICKS(MB85RC::cmd::SLEEP_RECOVERY_MS));
-      gFram.tick(nowMs(nullptr));
-      printStatus("recover after sleep wake", gFram.recover());
+    const MB85RC::Status wakeStatus = gFram.wake();
+    printStatus("sleep wake", wakeStatus);
+    const MB85RC::Status recovery = diagnostic::recoverAfterWake(
+        gFram, wakeStatus, esp_timer_get_time, [] { vTaskDelay(1); });
+    if (wakeStatus.ok()) {
+      printStatus("recover after sleep wake", recovery);
     }
     return;
   }

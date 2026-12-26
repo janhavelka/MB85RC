@@ -197,8 +197,8 @@ static constexpr uint8_t SLEEP_RESERVED_ADDR_W = 0xF8;
 /// Reserved 8-bit Sleep command byte used after the repeated START.
 static constexpr uint8_t SLEEP_ENTRY_COMMAND = 0x86;
 
-/// Conservative millisecond gate for the driver state machine.
-static constexpr uint32_t SLEEP_RECOVERY_MS = 1UL;
+/// Default wake gate in milliseconds, including one partial clock interval.
+static constexpr uint32_t SLEEP_RECOVERY_MS = 2UL;
 
 // ============================================================================
 // Memory Layout

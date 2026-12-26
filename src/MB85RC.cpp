@@ -481,12 +481,10 @@ Status MB85RC::wake() {
     return Status::Ok();
   }
 
-  uint32_t recoveryMs = (static_cast<uint32_t>(sleepRecoveryUs()) + 999UL) / 1000UL;
-  if (recoveryMs < cmd::SLEEP_RECOVERY_MS) {
-    recoveryMs = cmd::SLEEP_RECOVERY_MS;
-  }
+  // The first millisecond boundary can follow the wake callback immediately.
+  const uint32_t recoveryMs = (static_cast<uint32_t>(sleepRecoveryUs()) + 999U) / 1000U;
   _sleepState = SleepState::WAKING;
-  _sleepWakeReadyMs = _nowMs() + recoveryMs;
+  _sleepWakeReadyMs = _nowMs() + recoveryMs + 1U;
   return Status::Ok();
 }
 

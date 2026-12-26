@@ -69,6 +69,7 @@ namespace {
 
 struct FakeBus {
   uint32_t nowMs = 1000;
+  uint32_t wakeDurationMs = 0;
   uint32_t writeCalls = 0;
   uint32_t readCalls = 0;
   uint32_t specialCalls = 0;
@@ -494,6 +495,7 @@ TransportResult fakeSpecial(I2cSpecialOp op, const I2cSpecialTransfer& transfer,
                                       WriteCommit::NOT_APPLICABLE);
       }
       bus->sleeping = false;
+      bus->nowMs += bus->wakeDurationMs;
       return TransportResult::Ok(transfer.txLen, transfer.rxLen);
 
     default:
@@ -4294,6 +4296,7 @@ void test_diagnostic_interface_reset_clears_state_before_wake_and_identity() {
   TEST_ASSERT_TRUE(dev.getSettings().currentAddressKnown);
   const uint32_t originalTraffic = busTraffic(bus);
   uint32_t stage = 0U;
+  uint32_t waitedUs = 0U;
   // The device may also have stayed asleep across an external MCU reset.
   bus.sleeping = true;
   const Status result = diagnostic::resetAndRebind(dev, [&]() {
@@ -4311,12 +4314,12 @@ void test_diagnostic_interface_reset_clears_state_before_wake_and_identity() {
     wake.i2cAddress = cfg.i2cAddress;
     TEST_ASSERT_TRUE(fakeSpecial(I2cSpecialOp::WAKE_FROM_SLEEP, wake,
                                  cfg.i2cTimeoutMs, &bus).ok());
-    bus.nowMs += cmd::SLEEP_RECOVERY_MS;
+    waitedUs += cfg.sleepRecoveryUs;
     return Status::Ok();
   }, [&]() {
     TEST_ASSERT_EQUAL_UINT32(2U, stage++);
     TEST_ASSERT_FALSE(bus.sleeping);
-    TEST_ASSERT_TRUE(bus.nowMs >= cmd::SLEEP_RECOVERY_MS);
+    TEST_ASSERT_TRUE(waitedUs >= cmd::SLEEP_RECOVERY_US);
     return dev.begin(cfg);
   });
   TEST_ASSERT_TRUE(result.ok());
@@ -4342,6 +4345,7 @@ void test_diagnostic_interface_reset_failure_waits_for_awake_retry() {
   bool wakeSucceeds = false;
   uint32_t wakeAttempts = 0U;
   uint32_t bindAttempts = 0U;
+  uint32_t waitedUs = 0U;
   auto reset = [&]() {
     TEST_ASSERT_FALSE(dev.isInitialized());
     return resetSucceeds ? Status::Ok()
@@ -4355,13 +4359,13 @@ void test_diagnostic_interface_reset_failure_waits_for_awake_retry() {
     I2cSpecialTransfer stimulus;
     TEST_ASSERT_TRUE(fakeSpecial(I2cSpecialOp::WAKE_FROM_SLEEP, stimulus,
                                  cfg.i2cTimeoutMs, &bus).ok());
-    bus.nowMs += cmd::SLEEP_RECOVERY_MS;
+    waitedUs += cfg.sleepRecoveryUs;
     return Status::Ok();
   };
   auto bind = [&]() {
     ++bindAttempts;
     TEST_ASSERT_FALSE(bus.sleeping);
-    TEST_ASSERT_TRUE(bus.nowMs >= cmd::SLEEP_RECOVERY_MS);
+    TEST_ASSERT_TRUE(waitedUs >= cmd::SLEEP_RECOVERY_US);
     return dev.begin(cfg);
   };
   Status result = diagnostic::resetAndRebind(dev, reset, wake, bind);
@@ -6173,13 +6177,81 @@ void test_cancel_retains_already_completed_read_prefix() {
                            static_cast<uint32_t>(result.failedChunkOffset));
 }
 
+uint32_t truncatedNowMs(void* user) {
+  return static_cast<uint32_t>(*static_cast<int64_t*>(user) / 1000);
+}
+
+void checkWakeBoundary(DeviceVariant variant, uint16_t configuredUs, uint32_t readyMs,
+                       bool explicitTick) {
+  FakeBus bus;
+  MB85RC::MB85RC dev;
+  int64_t nowUs = 10999;
+  Config cfg = makeVariantConfig(bus, variant);
+  cfg.nowMs = truncatedNowMs;
+  cfg.timeUser = &nowUs;
+  cfg.sleepRecoveryUs = configuredUs;
+  TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+  TEST_ASSERT_TRUE(dev.enterSleep().ok());
+  TEST_ASSERT_TRUE(dev.wake().ok());
+  const uint32_t before = busTraffic(bus);
+  const uint32_t successes = dev.totalSuccess();
+  SettingsSnapshot settings;
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_EQUAL_UINT16(configuredUs ? configuredUs : 400U, settings.sleepRecoveryUs);
+
+  uint8_t value = 0U;
+  for (int64_t sample : {(readyMs - 1) * 1000LL, readyMs * 1000LL - 1}) {
+    nowUs = sample;
+    if (explicitTick) {
+      dev.tick(truncatedNowMs(&nowUs));
+    }
+    assertBusyDetail(dev.readByte(0U, value), BusyDetail::WAKING);
+    DeviceId id;
+    assertBusyDetail(dev.readDeviceId(id), BusyDetail::WAKING);
+    assertBusyDetail(dev.requestRead(0U, &value, 1U), BusyDetail::WAKING);
+    TEST_ASSERT_FALSE(dev.isTransferBusy());
+    TEST_ASSERT_TRUE(dev.sleepState() == SleepState::WAKING);
+    TEST_ASSERT_EQUAL_UINT32(before, busTraffic(bus));
+    TEST_ASSERT_EQUAL_UINT32(successes, dev.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(0U, dev.totalFailures());
+  }
+  TEST_ASSERT_EQUAL_UINT32(readyMs, settings.sleepWakeReadyMs);
+  nowUs = readyMs * 1000LL;
+  if (explicitTick) {
+    dev.tick(truncatedNowMs(&nowUs));
+    TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
+    TEST_ASSERT_EQUAL_UINT32(before, busTraffic(bus));
+  }
+  TEST_ASSERT_TRUE(dev.readByte(0U, value).ok());
+  TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
+  TEST_ASSERT_EQUAL_UINT32(before + 1U, busTraffic(bus));
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
+}
+
+void test_wake_gate_accounts_for_a_truncated_clock_on_each_sleep_variant() {
+  for (DeviceVariant variant : {DeviceVariant::MB85RC64TA, DeviceVariant::MB85RC512T,
+                                DeviceVariant::MB85RC1MT}) {
+    for (bool explicitTick : {false, true}) {
+      checkWakeBoundary(variant, 0U, 12U, explicitTick);
+      checkWakeBoundary(variant, 400U, 12U, explicitTick);
+      checkWakeBoundary(variant, 1000U, 12U, explicitTick);
+      checkWakeBoundary(variant, 1500U, 13U, explicitTick);
+      checkWakeBoundary(variant, UINT16_MAX, 77U, explicitTick);
+    }
+  }
+}
+
 void test_sleep_wake_deadline_handles_uint32_clock_wrap_without_io_wait() {
   FakeBus bus;
   MB85RC::MB85RC dev;
   TEST_ASSERT_TRUE(dev.bind(make64TaConfig(bus)).ok());
-  bus.nowMs = UINT32_MAX;
+  // The deadline must use the time after the wake transaction completes.
+  bus.nowMs = UINT32_MAX - 1U;
+  bus.wakeDurationMs = 1U;
   TEST_ASSERT_TRUE(dev.enterSleep().ok());
   TEST_ASSERT_TRUE(dev.wake().ok());
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, bus.nowMs);
+  TEST_ASSERT_EQUAL_UINT32(1U, dev.getSettings().sleepWakeReadyMs);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SleepState::WAKING),
                           static_cast<uint8_t>(dev.sleepState()));
   const uint32_t specialCalls = bus.specialCalls;
@@ -6187,9 +6259,104 @@ void test_sleep_wake_deadline_handles_uint32_clock_wrap_without_io_wait() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SleepState::WAKING),
                           static_cast<uint8_t>(dev.sleepState()));
   dev.tick(0U);
+  TEST_ASSERT_TRUE(dev.sleepState() == SleepState::WAKING);
+  dev.tick(1U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SleepState::AWAKE),
                           static_cast<uint8_t>(dev.sleepState()));
   TEST_ASSERT_EQUAL_UINT32(specialCalls, bus.specialCalls);
+}
+
+void test_wake_gate_can_expire_at_zero() {
+  FakeBus bus;
+  MB85RC::MB85RC dev;
+  TEST_ASSERT_TRUE(dev.bind(make64TaConfig(bus)).ok());
+  bus.nowMs = UINT32_MAX - 1U;
+  TEST_ASSERT_TRUE(dev.enterSleep().ok());
+  TEST_ASSERT_TRUE(dev.wake().ok());
+  SettingsSnapshot settings;
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_EQUAL_UINT32(0U, settings.sleepWakeReadyMs);
+  uint8_t value = 0U;
+  bus.nowMs = UINT32_MAX;
+  assertBusyDetail(dev.readByte(0U, value), BusyDetail::WAKING);
+  TEST_ASSERT_EQUAL_UINT32(0U, bus.readCalls);
+  bus.nowMs = 0U;
+  TEST_ASSERT_TRUE(dev.readByte(0U, value).ok());
+  TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
+}
+
+void test_native_wake_wait_rechecks_elapsed_time_and_driver_at_100_hz() {
+  for (uint16_t recoveryUs : {400U, 15000U}) {
+    FakeBus bus;
+    MB85RC::MB85RC dev;
+    int64_t nowUs = 10999;
+    Config cfg = make64TaConfig(bus);
+    cfg.nowMs = truncatedNowMs;
+    cfg.timeUser = &nowUs;
+    cfg.sleepRecoveryUs = recoveryUs;
+    TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+    TEST_ASSERT_TRUE(dev.enterSleep().ok());
+    const Status wake = dev.wake();
+    TEST_ASSERT_TRUE(wake.ok());
+    unsigned waits = 0;
+    auto waitTick = [&]() {
+      TEST_ASSERT_EQUAL_UINT32(2U, bus.specialCalls);
+      nowUs += (++waits == 1) ? 1 : 10000;
+    };
+    const Status st = diagnostic::recoverAfterWake(dev, wake, [&]() { return nowUs; }, waitTick);
+    TEST_ASSERT_TRUE(st.ok());
+    TEST_ASSERT_EQUAL_UINT32(recoveryUs == 400U ? 2U : 3U, waits);
+    TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
+    TEST_ASSERT_EQUAL_UINT32(3U, bus.specialCalls);
+    TEST_ASSERT_TRUE(bus.lastSpecialOp == I2cSpecialOp::READ_DEVICE_ID);
+  }
+}
+
+void test_native_wake_wait_requires_both_recovery_time_and_awake_state() {
+  for (bool clockHook : {false, true}) {
+    FakeBus bus;
+    MB85RC::MB85RC dev;
+    int64_t nowUs = 10000;
+    Config cfg = make64TaConfig(bus);
+    cfg.nowMs = clockHook ? truncatedNowMs : nullptr;
+    cfg.timeUser = &nowUs;
+    TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+    TEST_ASSERT_TRUE(dev.enterSleep().ok());
+    const Status wake = dev.wake();
+    TEST_ASSERT_TRUE(wake.ok());
+    // At 1 us an unclocked device already reports AWAKE. At 1001 us
+    // the configured wait has elapsed but the clocked device is WAKING.
+    unsigned waits = 0;
+    const Status st = diagnostic::recoverAfterWake(dev, wake, [&]() { return nowUs; }, [&]() {
+      nowUs += (++waits == 1) ? 1 : 1000;
+    });
+    TEST_ASSERT_TRUE(st.ok());
+    TEST_ASSERT_EQUAL_UINT32(clockHook ? 3U : 2U, waits);
+    TEST_ASSERT_EQUAL_UINT32(3U, bus.specialCalls);
+  }
+}
+
+void test_native_wake_wait_stops_on_failed_wake_or_stalled_clock() {
+  FakeBus bus;
+  MB85RC::MB85RC dev;
+  TEST_ASSERT_TRUE(dev.bind(make64TaConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.enterSleep().ok());
+  unsigned waits = 0;
+  auto nowUs = [&]() { return bus.nowMs * 1000LL; };
+  auto waitTick = [&]() { ++waits; };
+  bus.specialErrorRemaining = 1;
+  const Status failed = dev.wake();
+  TEST_ASSERT_TRUE(failed.is(Err::I2C_ERROR));
+  TEST_ASSERT_TRUE(diagnostic::recoverAfterWake(dev, failed, nowUs, waitTick).is(Err::I2C_ERROR));
+  TEST_ASSERT_EQUAL_UINT32(0U, waits);
+  TEST_ASSERT_EQUAL_UINT32(2U, busTraffic(bus));
+  const Status wake = dev.wake();
+  TEST_ASSERT_TRUE(wake.ok());
+  TEST_ASSERT_TRUE(diagnostic::recoverAfterWake(dev, wake, nowUs, waitTick).is(Err::TIMEOUT));
+  TEST_ASSERT_EQUAL_UINT32(3U, waits);
+  TEST_ASSERT_EQUAL_UINT32(3U, busTraffic(bus));
+  TEST_ASSERT_TRUE(dev.sleepState() == SleepState::WAKING);
 }
 
 void test_failed_write_commit_claims_are_normalized_conservatively() {
@@ -6661,7 +6828,12 @@ int main() {
   RUN_TEST(test_resumed_verified_write_abort_preserves_original_failure);
   RUN_TEST(test_not_committed_verified_write_fails_terminally_without_reconciliation);
   RUN_TEST(test_cancel_retains_already_completed_read_prefix);
+  RUN_TEST(test_wake_gate_accounts_for_a_truncated_clock_on_each_sleep_variant);
   RUN_TEST(test_sleep_wake_deadline_handles_uint32_clock_wrap_without_io_wait);
+  RUN_TEST(test_wake_gate_can_expire_at_zero);
+  RUN_TEST(test_native_wake_wait_rechecks_elapsed_time_and_driver_at_100_hz);
+  RUN_TEST(test_native_wake_wait_requires_both_recovery_time_and_awake_state);
+  RUN_TEST(test_native_wake_wait_stops_on_failed_wake_or_stalled_clock);
   RUN_TEST(test_failed_write_commit_claims_are_normalized_conservatively);
   RUN_TEST(test_verified_write_rejects_unbound_with_zero_callbacks);
   RUN_TEST(test_end_active_transfer_retains_cancelled_result_and_request_identity);

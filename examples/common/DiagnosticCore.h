@@ -30,6 +30,30 @@ MB85RC::Status resetAndRebind(MB85RC::MB85RC& dev,
   return awake.ok() ? bindDriver() : awake;
 }
 
+// nowUs shares the driver's clock domain. A scheduler tick can arrive almost
+// immediately, so check both the elapsed time and the driver's gate after it.
+template <typename NowUs, typename WaitTick>
+MB85RC::Status recoverAfterWake(MB85RC::MB85RC& dev, MB85RC::Status wakeStatus,
+                                NowUs nowUs, WaitTick waitTick) {
+  if (!wakeStatus.ok()) {
+    return wakeStatus;
+  }
+  const int64_t startUs = nowUs();
+  const uint16_t recoveryUs = dev.sleepRecoveryUs();
+  // At up to 1 kHz, allow for rounding, the driver's margin and a partial
+  // first tick. Bound the number of waits even if the clock stalls.
+  const uint32_t waitLimit = recoveryUs / 1000U + 3U;
+  for (uint32_t i = 0; i < waitLimit; ++i) {
+    waitTick();
+    const int64_t currentUs = nowUs();
+    dev.tick(static_cast<uint32_t>(currentUs / 1000LL));
+    if (currentUs - startUs >= recoveryUs && dev.sleepState() == MB85RC::SleepState::AWAKE) {
+      return dev.recover();
+    }
+  }
+  return MB85RC::Status::Error(MB85RC::Err::TIMEOUT, "Sleep wake recovery wait exhausted");
+}
+
 inline const char* errToStr(MB85RC::Err err) {
   using namespace MB85RC;
   switch (err) {
