@@ -254,9 +254,9 @@ public:
   /// Compatibility lifecycle: bind, then perform one explicit presence/identity
   /// transaction. A transport/identity failure is returned but the valid passive
   /// binding to the new configuration is retained so the external owner may
-  /// try again later. This includes a fixed Device-ID-capable variant supplied
-  /// without i2cSpecial: bind() can succeed for normal memory access while
-  /// begin() returns INVALID_CONFIG from its identity check.
+  /// try again later. For a fixed variant with Device ID but no i2cSpecial
+  /// callback, begin() returns UNSUPPORTED from the identity check and the
+  /// binding remains usable for normal memory access.
   /// Does not configure or take ownership of the caller-managed I2C bus.
   /// @param config Configuration including transport callbacks
   /// @return Status::Ok() when binding and the compatibility check succeeds;
@@ -414,9 +414,9 @@ public:
   /// Send the active variant's Sleep entry sequence.
   ///
   /// The sequence is emitted through Config::i2cSpecial. On success the driver
-  /// marks the device ASLEEP and invalidates current-address tracking. Memory
-  /// and Device ID operations return BUSY until wake()/wakeFromSleep() and the
-  /// recovery interval complete. No delay is inserted by the core.
+  /// marks the device ASLEEP and invalidates current-address tracking. The
+  /// driver blocks memory and Device ID access with BUSY while ASLEEP or
+  /// WAKING. See wake() for the caller's recovery wait and optional clock gate.
   /// @return Status::Ok() when the sleep entry sequence is accepted.
   Status enterSleep();
 

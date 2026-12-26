@@ -133,20 +133,23 @@ def main() -> int:
         if token not in text:
             fail(f"HS/Sleep native token missing: {token}")
     # Native tests exercise the helper with a fake clock. Check that the CLI
-    # uses it with the real clock and a nonzero wait instead of a direct recover.
+    # passes the actual wake result, ESP timer and one-tick wait to that helper.
     code = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.DOTALL)
     wake = re.search(
         r'if\s*\(strcmp\(full,\s*"sleep wake"\)\s*==\s*0\)\s*\{(.*?)\breturn\s*;',
         code, re.DOTALL,
     )
     wake_code = wake.group(1) if wake else ""
-    if not re.search(
-        r"\bdiagnostic::recoverAfterWake\s*\(\s*gFram\s*,\s*\w+\s*,\s*esp_timer_get_time\s*,",
-        wake_code,
-    ):
-        fail("sleep wake must use recoverAfterWake with the ESP timer")
-    if not re.search(r"\bvTaskDelay\s*\(\s*1[Uu]?\s*\)", wake_code):
-        fail("sleep wake must wait one tick per check")
+    status = re.search(r"\b(\w+)\s*=\s*gFram\.wake\(\);", wake_code)
+    if not status:
+        fail("sleep wake must capture the result of gFram.wake()")
+    after_wake = "".join(wake_code[status.end():].split())
+    helper_call = (
+        f"=diagnostic::recoverAfterWake(gFram,{status.group(1)},"
+        "esp_timer_get_time,[]{vTaskDelay(1);});"
+    )
+    if helper_call not in after_wake:
+        fail("recoverAfterWake must receive the wake result, ESP timer and one-tick wait")
     if re.search(r"\bgFram\s*\.\s*recover\s*\(", wake_code):
         fail("sleep wake must leave recovery to the helper")
     for token in MODE_CONTRACT_TOKENS:

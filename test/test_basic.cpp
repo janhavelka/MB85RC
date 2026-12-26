@@ -5115,6 +5115,12 @@ void test_bind_is_zero_io_and_fixed_variant_is_immediately_usable() {
   TEST_ASSERT_EQUAL_HEX8(0xA5U, value);
   TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
   TEST_ASSERT_EQUAL_UINT32(5U, bus.lastTimeoutMs);
+
+  // Identity needs the optional special callback. Ordinary reads remain usable.
+  TEST_ASSERT_TRUE(dev.begin(dev.getConfig()).is(Err::UNSUPPORTED));
+  TEST_ASSERT_EQUAL_UINT32(1U, busTraffic(bus));
+  TEST_ASSERT_TRUE(dev.readOnce(0x10U, &value, 1U).ok());
+  TEST_ASSERT_EQUAL_UINT32(2U, bus.readCalls);
 }
 
 void test_bind_rejects_small_and_clamps_large_transport_limits_without_io() {
@@ -5249,6 +5255,7 @@ void check64TaRebind(bool useBegin, bool useGetter) {
   cfg.sleepRecoveryUs = 1500U;
   TEST_ASSERT_TRUE(dev.bind(cfg).ok());
   TEST_ASSERT_TRUE(dev.writeByte(0U, 0xABU).ok());
+  TEST_ASSERT_TRUE(dev.setHighSpeedMode(true).ok());
   const Config expected = dev.getConfig();
   const uint32_t before = busTraffic(bus);
   Status st;
@@ -5266,6 +5273,7 @@ void check64TaRebind(bool useBegin, bool useGetter) {
   SettingsSnapshot settings;
   TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
   TEST_ASSERT_FALSE(settings.currentAddressKnown);
+  TEST_ASSERT_FALSE(settings.highSpeedModeEnabled);
   TEST_ASSERT_TRUE(settings.activeVariant == DeviceVariant::MB85RC64TA);
   if (useBegin) {
     TEST_ASSERT_TRUE(bus.lastSpecialOp == I2cSpecialOp::READ_DEVICE_ID);
@@ -5274,9 +5282,11 @@ void check64TaRebind(bool useBegin, bool useGetter) {
 
   uint8_t value = 0U;
   TEST_ASSERT_TRUE(dev.readByte(0U, value).ok());
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
   TEST_ASSERT_EQUAL_HEX8(0xABU, value);
   TEST_ASSERT_EQUAL_HEX8(0x52U, bus.lastI2cAddress);
   TEST_ASSERT_TRUE(dev.writeByte(0U, 0xCDU).ok());
+  TEST_ASSERT_EQUAL_UINT32(2U, bus.writeCalls);
   TEST_ASSERT_EQUAL_HEX8(0xCDU, bus.mem[0]);
   TEST_ASSERT_EQUAL_HEX8(0x52U, bus.lastI2cAddress);
 }
@@ -6181,11 +6191,11 @@ uint32_t truncatedNowMs(void* user) {
   return static_cast<uint32_t>(*static_cast<int64_t*>(user) / 1000);
 }
 
-void checkWakeBoundary(DeviceVariant variant, uint16_t configuredUs, uint32_t readyMs,
-                       bool explicitTick) {
+void checkWakeBoundary(DeviceVariant variant, bool explicitTick, uint16_t configuredUs,
+                       int64_t wakeUs, int64_t readyUs) {
   FakeBus bus;
   MB85RC::MB85RC dev;
-  int64_t nowUs = 10999;
+  int64_t nowUs = wakeUs;
   Config cfg = makeVariantConfig(bus, variant);
   cfg.nowMs = truncatedNowMs;
   cfg.timeUser = &nowUs;
@@ -6194,13 +6204,14 @@ void checkWakeBoundary(DeviceVariant variant, uint16_t configuredUs, uint32_t re
   TEST_ASSERT_TRUE(dev.enterSleep().ok());
   TEST_ASSERT_TRUE(dev.wake().ok());
   const uint32_t before = busTraffic(bus);
-  const uint32_t successes = dev.totalSuccess();
   SettingsSnapshot settings;
   TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
   TEST_ASSERT_EQUAL_UINT16(configuredUs ? configuredUs : 400U, settings.sleepRecoveryUs);
+  TEST_ASSERT_EQUAL_UINT32(truncatedNowMs(&readyUs), settings.sleepWakeReadyMs);
+  TEST_ASSERT_EQUAL_UINT32(0U, settings.totalFailures);
 
   uint8_t value = 0U;
-  for (int64_t sample : {(readyMs - 1) * 1000LL, readyMs * 1000LL - 1}) {
+  for (int64_t sample : {readyUs - 1000, readyUs - 1}) {
     nowUs = sample;
     if (explicitTick) {
       dev.tick(truncatedNowMs(&nowUs));
@@ -6212,11 +6223,12 @@ void checkWakeBoundary(DeviceVariant variant, uint16_t configuredUs, uint32_t re
     TEST_ASSERT_FALSE(dev.isTransferBusy());
     TEST_ASSERT_TRUE(dev.sleepState() == SleepState::WAKING);
     TEST_ASSERT_EQUAL_UINT32(before, busTraffic(bus));
-    TEST_ASSERT_EQUAL_UINT32(successes, dev.totalSuccess());
-    TEST_ASSERT_EQUAL_UINT32(0U, dev.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(settings.totalSuccess, dev.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(settings.totalFailures, dev.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(settings.lastOkMs, dev.lastOkMs());
+    TEST_ASSERT_TRUE(dev.state() == settings.state);
   }
-  TEST_ASSERT_EQUAL_UINT32(readyMs, settings.sleepWakeReadyMs);
-  nowUs = readyMs * 1000LL;
+  nowUs = readyUs;
   if (explicitTick) {
     dev.tick(truncatedNowMs(&nowUs));
     TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
@@ -6226,17 +6238,18 @@ void checkWakeBoundary(DeviceVariant variant, uint16_t configuredUs, uint32_t re
   TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
   TEST_ASSERT_EQUAL_UINT32(before + 1U, busTraffic(bus));
   TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
+  TEST_ASSERT_EQUAL_HEX8(cfg.i2cAddress, bus.lastI2cAddress);
 }
 
 void test_wake_gate_accounts_for_a_truncated_clock_on_each_sleep_variant() {
   for (DeviceVariant variant : {DeviceVariant::MB85RC64TA, DeviceVariant::MB85RC512T,
                                 DeviceVariant::MB85RC1MT}) {
     for (bool explicitTick : {false, true}) {
-      checkWakeBoundary(variant, 0U, 12U, explicitTick);
-      checkWakeBoundary(variant, 400U, 12U, explicitTick);
-      checkWakeBoundary(variant, 1000U, 12U, explicitTick);
-      checkWakeBoundary(variant, 1500U, 13U, explicitTick);
-      checkWakeBoundary(variant, UINT16_MAX, 77U, explicitTick);
+      checkWakeBoundary(variant, explicitTick, 0U, 10999, 12000);
+      checkWakeBoundary(variant, explicitTick, 400U, 10999, 12000);
+      checkWakeBoundary(variant, explicitTick, 1000U, 10999, 12000);
+      checkWakeBoundary(variant, explicitTick, 1500U, 10999, 13000);
+      checkWakeBoundary(variant, explicitTick, UINT16_MAX, 10999, 77000);
     }
   }
 }
@@ -6266,24 +6279,16 @@ void test_sleep_wake_deadline_handles_uint32_clock_wrap_without_io_wait() {
   TEST_ASSERT_EQUAL_UINT32(specialCalls, bus.specialCalls);
 }
 
-void test_wake_gate_can_expire_at_zero() {
-  FakeBus bus;
-  MB85RC::MB85RC dev;
-  TEST_ASSERT_TRUE(dev.bind(make64TaConfig(bus)).ok());
-  bus.nowMs = UINT32_MAX - 1U;
-  TEST_ASSERT_TRUE(dev.enterSleep().ok());
-  TEST_ASSERT_TRUE(dev.wake().ok());
-  SettingsSnapshot settings;
-  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
-  TEST_ASSERT_EQUAL_UINT32(0U, settings.sleepWakeReadyMs);
-  uint8_t value = 0U;
-  bus.nowMs = UINT32_MAX;
-  assertBusyDetail(dev.readByte(0U, value), BusyDetail::WAKING);
-  TEST_ASSERT_EQUAL_UINT32(0U, bus.readCalls);
-  bus.nowMs = 0U;
-  TEST_ASSERT_TRUE(dev.readByte(0U, value).ok());
-  TEST_ASSERT_TRUE(dev.sleepState() == SleepState::AWAKE);
-  TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
+void test_wake_gate_can_expire_at_zero_or_one_after_rollover() {
+  // Keep the simulated time monotonic. Only the driver's millisecond clock wraps.
+  constexpr int64_t wrapUs = (UINT32_MAX + 1LL) * 1000;
+  for (DeviceVariant variant : {DeviceVariant::MB85RC64TA, DeviceVariant::MB85RC512T,
+                                DeviceVariant::MB85RC1MT}) {
+    for (bool explicitTick : {false, true}) {
+      checkWakeBoundary(variant, explicitTick, 400U, wrapUs - 2000, wrapUs);
+      checkWakeBoundary(variant, explicitTick, 400U, wrapUs - 1000, wrapUs + 1000);
+    }
+  }
 }
 
 void test_native_wake_wait_rechecks_elapsed_time_and_driver_at_100_hz() {
@@ -6830,7 +6835,7 @@ int main() {
   RUN_TEST(test_cancel_retains_already_completed_read_prefix);
   RUN_TEST(test_wake_gate_accounts_for_a_truncated_clock_on_each_sleep_variant);
   RUN_TEST(test_sleep_wake_deadline_handles_uint32_clock_wrap_without_io_wait);
-  RUN_TEST(test_wake_gate_can_expire_at_zero);
+  RUN_TEST(test_wake_gate_can_expire_at_zero_or_one_after_rollover);
   RUN_TEST(test_native_wake_wait_rechecks_elapsed_time_and_driver_at_100_hz);
   RUN_TEST(test_native_wake_wait_requires_both_recovery_time_and_awake_state);
   RUN_TEST(test_native_wake_wait_stops_on_failed_wake_or_stalled_clock);
