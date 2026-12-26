@@ -367,7 +367,7 @@ inline MB85RC::TransportResult wireSpecial(
 }
 
 /**
- * @brief Initialize Wire with default pins and frequency.
+ * @brief Initialize Wire on the supplied SDA and SCL pins.
  *
  * @param context Adapter state retained for the lifetime of the driver binding
  * @param wire Wire instance owned by the application

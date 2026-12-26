@@ -2,11 +2,8 @@
  * @file BoardConfig.h
  * @brief Example board configuration for ESP32-S2 / ESP32-S3 reference hardware.
  *
- * These are convenience defaults for reference designs only.
- * NOT part of the library API. Override for your hardware.
- *
- * @warning The library itself is board-agnostic. All pins are passed via Config.
- *          These defaults are provided for examples only.
+ * Adjust these values for your board. The Arduino example passes the pins
+ * to the Wire adapter. The driver receives transport callbacks through Config.
  */
 
 #pragma once
@@ -16,14 +13,6 @@
 #include "examples/common/I2cTransport.h"
 
 namespace board {
-
-// ====================================================================
-// EXAMPLE DEFAULTS - ESP32-S2 / ESP32-S3 REFERENCE HARDWARE
-// ====================================================================
-// These values are NOT library defaults. They are example-only values.
-// Override them for your board by creating your own BoardConfig.h or
-// passing explicit values to Config structs in your application.
-// ====================================================================
 
 /// @brief I2C SDA pin (data line). Example default for ESP32-S2/S3.
 static constexpr int I2C_SDA = 8;

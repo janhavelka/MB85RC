@@ -25,7 +25,6 @@
 
 struct StressStats {
   uint32_t startMs = 0;
-  uint32_t endMs = 0;
   int target = 0;
   int attempts = 0;
   int success = 0;
@@ -36,7 +35,6 @@ struct StressStats {
 MB85RC::MB85RC device;
 transport::WireContext wireContext;
 bool verboseMode = false;
-StressStats stressStats;
 
 static constexpr int DEFAULT_STRESS_COUNT = 10;
 static constexpr int MAX_STRESS_COUNT = 100000;
@@ -117,20 +115,12 @@ const char* skipCountColor(uint32_t value) {
   return (value == 0U) ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW;
 }
 
-uint32_t stressProgressStep(uint32_t total) {
-  if (total == 0U) {
-    return 0U;
-  }
-  const uint32_t step = total / STRESS_PROGRESS_UPDATES;
-  return (step == 0U) ? 1U : step;
-}
-
 void printStressProgress(uint32_t completed, uint32_t total, uint32_t okCount, uint32_t failCount) {
   if (completed == 0U || total == 0U) {
     return;
   }
-  const uint32_t step = stressProgressStep(total);
-  if (step == 0U || (completed != total && (completed % step) != 0U)) {
+  const uint32_t step = total < STRESS_PROGRESS_UPDATES ? 1U : total / STRESS_PROGRESS_UPDATES;
+  if (completed != total && (completed % step) != 0U) {
     return;
   }
   const float pct = (100.0f * static_cast<float>(completed)) / static_cast<float>(total);
@@ -492,7 +482,7 @@ void printSettings() {
   Serial.printf("  Offline threshold: %u\n", snap.offlineThreshold);
   Serial.printf("  nowMs hook: %s%s%s\n",
                 snap.hasNowMsHook ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW,
-                snap.hasNowMsHook ? "present" : "millis() fallback",
+                snap.hasNowMsHook ? "present" : "absent",
                 LOG_COLOR_RESET);
   Serial.printf("  Expected variant: %s\n", diagnostic::deviceVariantToStr(snap.expectedVariant));
   Serial.printf("  Active variant: %s%s%s\n",
@@ -549,18 +539,6 @@ void reportUnsupportedMode() {
   LOGW("This diagnostic adapter implements only the Device ID special operation.");
 }
 
-void handleHighSpeedCommand(const String& cmd) {
-  printHighSpeedSupport();
-  if (cmd == "hs" || cmd == "hs support") {
-    return;
-  }
-  if (cmd == "hs enter" || cmd == "hs exit") {
-    reportUnsupportedMode();
-    return;
-  }
-  LOGW("Usage: hs | hs support | hs enter | hs exit");
-}
-
 void printSleepSupport() {
   MB85RC::SettingsSnapshot snap = device.getSettings();
   Serial.println("Sleep mode:");
@@ -572,18 +550,6 @@ void printSleepSupport() {
   Serial.println("  Core sleep state: tracked separately from driver health; no hidden delay is inserted");
   Serial.println("  Arduino Wire diagnostic transport: Device ID special operation only; raw Sleep unsupported");
   Serial.println("  Hardware validation: not claimed by this diagnostic");
-}
-
-void handleSleepCommand(const String& cmd) {
-  printSleepSupport();
-  if (cmd == "sleep" || cmd == "sleep support") {
-    return;
-  }
-  if (cmd == "sleep enter" || cmd == "sleep wake") {
-    reportUnsupportedMode();
-    return;
-  }
-  LOGW("Usage: sleep | sleep support | sleep enter | sleep wake");
 }
 
 void readRangeForDump(uint32_t address, uint32_t len) {
@@ -632,36 +598,25 @@ struct StringScanState {
   uint32_t currentLen = 0;
   uint32_t startAddr = 0;
   uint32_t matches = 0;
-  uint8_t previewLen = 0;
-  bool active = false;
-  bool truncated = false;
-  char preview[49] = {0};
+  uint8_t preview[48] = {};
 };
 
 void flushStringScan(StringScanState& state) {
-  if (!state.active) {
-    return;
-  }
-
   if (state.currentLen >= state.minLen) {
     Serial.printf("  %04lX len=%lu \"",
                   static_cast<unsigned long>(state.startAddr),
                   static_cast<unsigned long>(state.currentLen));
-    for (uint8_t i = 0; i < state.previewLen; ++i) {
-      printEscapedByte(static_cast<uint8_t>(state.preview[i]));
+    for (size_t i = 0; i < state.currentLen && i < sizeof(state.preview); ++i) {
+      printEscapedByte(state.preview[i]);
     }
-    if (state.truncated) {
+    if (state.currentLen > sizeof(state.preview)) {
       Serial.print("...");
     }
     Serial.println("\"");
     state.matches++;
   }
 
-  state.active = false;
   state.currentLen = 0;
-  state.previewLen = 0;
-  state.preview[0] = '\0';
-  state.truncated = false;
 }
 
 void scanPrintableStrings(uint32_t address, uint32_t len, uint16_t minLen) {
@@ -672,24 +627,14 @@ void scanPrintableStrings(uint32_t address, uint32_t len, uint16_t minLen) {
                         [&state](uint32_t chunkAddr, const uint8_t* data, size_t chunkLen) {
                           for (size_t i = 0; i < chunkLen; ++i) {
                             const uint8_t value = data[i];
-                            const uint32_t byteAddr = memoryAddressAtOffset(chunkAddr, i);
                             if (isPrintableAscii(value)) {
-                              if (!state.active) {
-                                state.active = true;
-                                state.startAddr = byteAddr;
-                                state.currentLen = 0;
-                                state.previewLen = 0;
-                                state.preview[0] = '\0';
-                                state.truncated = false;
+                              if (state.currentLen == 0U) {
+                                state.startAddr = memoryAddressAtOffset(chunkAddr, i);
                               }
-
-                              state.currentLen++;
-                              if (state.previewLen + 1U < sizeof(state.preview)) {
-                                state.preview[state.previewLen++] = static_cast<char>(value);
-                                state.preview[state.previewLen] = '\0';
-                              } else {
-                                state.truncated = true;
+                              if (state.currentLen < sizeof(state.preview)) {
+                                state.preview[state.currentLen] = value;
                               }
+                              ++state.currentLen;
                             } else {
                               flushStringScan(state);
                             }
@@ -715,8 +660,6 @@ void printCurrentAddressRead() {
     return;
   }
 
-  const bool hadCurrentAddress = snap.currentAddressKnown;
-  const uint32_t currentAddr = snap.currentAddress;
   uint8_t value = 0;
   st = device.readCurrentAddress(value);
   if (!st.ok()) {
@@ -724,13 +667,9 @@ void printCurrentAddressRead() {
     return;
   }
 
-  if (hadCurrentAddress) {
-    Serial.printf("Current[0x%04lX] = 0x%02X\n",
-                  static_cast<unsigned long>(currentAddr),
-                  value);
-  } else {
-    Serial.printf("Current = 0x%02X\n", value);
-  }
+  Serial.printf("Current[0x%04lX] = 0x%02X\n",
+                static_cast<unsigned long>(snap.currentAddress),
+                value);
 }
 
 void printCurrentAddressReadRange(uint32_t len) {
@@ -767,19 +706,8 @@ void printCurrentAddressReadRange(uint32_t len) {
   }
 }
 
-void resetStressStats(int target) {
-  stressStats.startMs = millis();
-  stressStats.endMs = 0;
-  stressStats.target = target;
-  stressStats.attempts = 0;
-  stressStats.success = 0;
-  stressStats.errors = 0;
-  stressStats.lastError = MB85RC::Status::Ok();
-}
-
-void finishStressStats() {
-  stressStats.endMs = millis();
-  const uint32_t durationMs = stressStats.endMs - stressStats.startMs;
+void finishStressStats(const StressStats& stressStats) {
+  const uint32_t durationMs = millis() - stressStats.startMs;
   const float successPct =
       (stressStats.attempts > 0)
           ? (100.0f * static_cast<float>(stressStats.success) /
@@ -817,13 +745,15 @@ void finishStressStats() {
 }
 
 void runStress(int count) {
-  resetStressStats(count);
+  StressStats stressStats;
+  stressStats.startMs = millis();
+  stressStats.target = count;
   const uint32_t succBefore = device.totalSuccess();
   const uint32_t failBefore = device.totalFailures();
   const uint32_t capacity = device.capacityBytes();
   if (capacity == 0UL) {
     LOGW("Active capacity is zero");
-    finishStressStats();
+    finishStressStats(stressStats);
     return;
   }
   const uint32_t scratchAddr =
@@ -833,7 +763,7 @@ void runStress(int count) {
   printCheckStatus("backup stress byte", backup);
   if (!backup.ok()) {
     stressStats.lastError = backup;
-    finishStressStats();
+    finishStressStats(stressStats);
     return;
   }
 
@@ -884,7 +814,7 @@ void runStress(int count) {
   const uint32_t successDelta = device.totalSuccess() - succBefore;
   const uint32_t failDelta = device.totalFailures() - failBefore;
 
-  finishStressStats();
+  finishStressStats(stressStats);
   Serial.printf("  Tracked I2C health delta: %ssuccess +%lu%s, %sfailures +%lu%s\n",
                 nonZeroGoodColor(successDelta),
                 static_cast<unsigned long>(successDelta),
@@ -1098,6 +1028,14 @@ void runSelfTest() {
     report(name, SelftestOutcome::SKIP, note);
   };
 
+  auto printSummary = [&]() {
+    Serial.printf("Selftest result: pass=%s%lu%s fail=%s%lu%s skip=%s%lu%s\n",
+                  nonZeroGoodColor(result.pass), static_cast<unsigned long>(result.pass), LOG_COLOR_RESET,
+                  zeroGoodColor(result.fail), static_cast<unsigned long>(result.fail), LOG_COLOR_RESET,
+                  skipCountColor(result.skip),
+                  static_cast<unsigned long>(result.skip), LOG_COLOR_RESET);
+  };
+
   Serial.println("=== MB85RC selftest (diagnostic commands) ===");
 
   const uint32_t succBefore = device.totalSuccess();
@@ -1113,10 +1051,7 @@ void runSelfTest() {
   if (st.code == MB85RC::Err::NOT_INITIALIZED) {
     reportSkip("probe responds", "driver not initialized");
     reportSkip("remaining checks", "selftest aborted");
-    Serial.printf("Selftest result: pass=%s%lu%s fail=%s%lu%s skip=%s%lu%s\n",
-                  nonZeroGoodColor(result.pass), static_cast<unsigned long>(result.pass), LOG_COLOR_RESET,
-                  zeroGoodColor(result.fail), static_cast<unsigned long>(result.fail), LOG_COLOR_RESET,
-                  skipCountColor(result.skip), static_cast<unsigned long>(result.skip), LOG_COLOR_RESET);
+    printSummary();
     return;
   }
   reportCheck("probe responds", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
@@ -1144,11 +1079,25 @@ void runSelfTest() {
     reportCheck("readDeviceIdRaw", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
   }
 
-  // Write/Read test at address 0x0000
-  // Save original value first
+  // Back up every affected region before the first write. The boundary
+  // check reuses the original byte at address zero.
   uint8_t origVal = 0;
-  st = device.readByte(0x0000, origVal);
-  reportCheck("readByte(0x0000)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
+  uint8_t origBuf[4] = {};
+  uint8_t origFill[8] = {};
+  uint8_t lastOrig = 0;
+  auto backup = [&](const char* name, const MB85RC::Status& status) {
+    reportCheck(name, status.ok(), status.ok() ? "" : diagnostic::errToStr(status.code));
+    return status.ok();
+  };
+  if (result.fail != 0U ||
+      !backup("readByte(0x0000)", device.readByte(0x0000, origVal)) ||
+      !backup("read(0x0010, 4)", device.read(0x0010, origBuf, sizeof(origBuf))) ||
+      !backup("read fill area", device.read(0x0020, origFill, sizeof(origFill))) ||
+      !backup("readByte(max address)", device.readByte(maxAddr, lastOrig))) {
+    reportSkip("remaining checks", "preflight failed, no writes attempted");
+    printSummary();
+    return;
+  }
 
   const uint8_t testPattern = 0xA5;
   st = device.writeByte(0x0000, testPattern);
@@ -1173,10 +1122,6 @@ void runSelfTest() {
 
   // Multi-byte write/read
   uint8_t testBuf[4] = {0xDE, 0xAD, 0xBE, 0xEF};
-  uint8_t origBuf[4] = {};
-  st = device.read(0x0010, origBuf, 4);
-  reportCheck("read(0x0010, 4)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
-
   st = device.write(0x0010, testBuf, 4);
   reportCheck("write(0x0010, 4)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
 
@@ -1200,10 +1145,6 @@ void runSelfTest() {
   }
 
   // Fill test
-  uint8_t origFill[8] = {};
-  st = device.read(0x0020, origFill, 8);
-  reportCheck("read fill area", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
-
   st = device.fill(0x0020, 0x55, 8);
   reportCheck("fill(0x0020, 0x55, 8)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
 
@@ -1238,13 +1179,6 @@ void runSelfTest() {
   reportCheck("current address known", st.ok() && snap.currentAddressKnown, "");
   reportCheck("runtime capacity valid", st.ok() && snap.capacityBytes == capacity, "");
 
-  uint8_t lastOrig = 0;
-  uint8_t firstOrig = 0;
-  st = device.readByte(maxAddr, lastOrig);
-  reportCheck("readByte(max address)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
-  st = device.readByte(0x0000, firstOrig);
-  reportCheck("readByte(0x0000)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
-
   st = device.writeByte(maxAddr, 0x3C);
   reportCheck("writeByte(max address, 0x3C)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
   st = device.writeByte(0x0000, 0xC3);
@@ -1267,13 +1201,13 @@ void runSelfTest() {
 
   st = device.writeByte(maxAddr, lastOrig);
   reportCheck("restoreByte(max address)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
-  st = device.writeByte(0x0000, firstOrig);
+  st = device.writeByte(0x0000, origVal);
   reportCheck("restoreByte(0x0000 after boundary check)", st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
   if (st.ok()) {
     uint8_t verifyFirst = 0;
     st = device.readByte(0x0000, verifyFirst);
     reportCheck("verify restore(0x0000 after boundary check)",
-                st.ok() && verifyFirst == firstOrig,
+                st.ok() && verifyFirst == origVal,
                 st.ok() ? "" : diagnostic::errToStr(st.code));
   } else {
     reportCheck("verify restore(0x0000 after boundary check)", false, diagnostic::errToStr(st.code));
@@ -1309,11 +1243,7 @@ void runSelfTest() {
   reportCheck("runtime capacity matches active variant",
               activeVariant != nullptr && capacity == activeVariant->memoryBytes, "");
 
-  Serial.printf("Selftest result: pass=%s%lu%s fail=%s%lu%s skip=%s%lu%s\n",
-                nonZeroGoodColor(result.pass), static_cast<unsigned long>(result.pass), LOG_COLOR_RESET,
-                zeroGoodColor(result.fail), static_cast<unsigned long>(result.fail), LOG_COLOR_RESET,
-                skipCountColor(result.skip),
-                static_cast<unsigned long>(result.skip), LOG_COLOR_RESET);
+  printSummary();
 }
 
 void runReadWriteSuite() {
@@ -1342,6 +1272,12 @@ void runReadWriteSuite() {
     reportCheck(name, st.ok(), st.ok() ? "" : diagnostic::errToStr(st.code));
   };
 
+  auto printSummary = [&]() {
+    Serial.printf("Read/write suite result: pass=%s%lu%s fail=%s%lu%s\n",
+                  nonZeroGoodColor(result.pass), static_cast<unsigned long>(result.pass), LOG_COLOR_RESET,
+                  zeroGoodColor(result.fail), static_cast<unsigned long>(result.fail), LOG_COLOR_RESET);
+  };
+
   Serial.println("=== Read/Write Suite ===");
 
   if (!device.isInitialized()) {
@@ -1367,35 +1303,22 @@ void runReadWriteSuite() {
   uint8_t originalScratch[RW_SUITE_LEN] = {};
   uint8_t originalFill[RW_SUITE_FILL_LEN] = {};
   uint8_t originalTail[8] = {};
-  bool haveScratch = false;
-  bool haveFill = false;
-  bool haveTail = false;
   const uint32_t tailAddr = capacity - static_cast<uint32_t>(sizeof(originalTail));
 
-  MB85RC::Status st = typed_memory::readBytes(device,
-                                              scratchAddr,
-                                              originalScratch,
-                                              sizeof(originalScratch));
-  haveScratch = st.ok();
-  reportStatus("backup scratch region", st);
-
-  st = typed_memory::readBytes(device,
-                               fillAddr,
-                               originalFill,
-                               sizeof(originalFill));
-  haveFill = st.ok();
-  reportStatus("backup fill region", st);
-
-  st = device.read(tailAddr, originalTail, sizeof(originalTail));
-  haveTail = st.ok();
-  reportStatus("backup tail region", st);
+  reportStatus("backup scratch region", device.read(scratchAddr, originalScratch, sizeof(originalScratch)));
+  reportStatus("backup fill region", device.read(fillAddr, originalFill, sizeof(originalFill)));
+  reportStatus("backup tail region", device.read(tailAddr, originalTail, sizeof(originalTail)));
+  if (result.fail != 0U) {
+    printSummary();
+    return;
+  }
 
   uint8_t scratchPattern[RW_SUITE_LEN] = {};
   for (size_t i = 0; i < sizeof(scratchPattern); ++i) {
     scratchPattern[i] = static_cast<uint8_t>(0x21U + static_cast<uint8_t>(i * 13U));
   }
 
-  st = device.write(scratchAddr, scratchPattern, sizeof(scratchPattern));
+  MB85RC::Status st = device.write(scratchAddr, scratchPattern, sizeof(scratchPattern));
   reportStatus("write scratch pattern", st);
 
   MB85RC::VerifyResult verify;
@@ -1436,26 +1359,14 @@ void runReadWriteSuite() {
               st.ok() && std::memcmp(tailReadBack, tailPattern, sizeof(tailReadBack)) == 0,
               "");
 
-  if (haveScratch) {
-    reportStatus("restore scratch region",
-                 diagnostic::restoreVerified(device, scratchAddr,
-                                 originalScratch,
-                                 sizeof(originalScratch)));
-  }
-  if (haveFill) {
-    reportStatus("restore fill region",
-                 diagnostic::restoreVerified(device, fillAddr,
-                                 originalFill,
-                                 sizeof(originalFill)));
-  }
-  if (haveTail) {
-    reportStatus("restore tail region",
-                 diagnostic::restoreVerified(device, tailAddr, originalTail, sizeof(originalTail)));
-  }
+  reportStatus("restore scratch region",
+               diagnostic::restoreVerified(device, scratchAddr, originalScratch, sizeof(originalScratch)));
+  reportStatus("restore fill region",
+               diagnostic::restoreVerified(device, fillAddr, originalFill, sizeof(originalFill)));
+  reportStatus("restore tail region",
+               diagnostic::restoreVerified(device, tailAddr, originalTail, sizeof(originalTail)));
 
-  Serial.printf("Read/write suite result: pass=%s%lu%s fail=%s%lu%s\n",
-                nonZeroGoodColor(result.pass), static_cast<unsigned long>(result.pass), LOG_COLOR_RESET,
-                zeroGoodColor(result.fail), static_cast<unsigned long>(result.fail), LOG_COLOR_RESET);
+  printSummary();
 }
 
 struct XferDemoResult {
@@ -1463,7 +1374,7 @@ struct XferDemoResult {
   uint32_t fail = 0;
 };
 
-void reportXferDemoCheck(XferDemoResult& result, const char* name, bool ok, const char* note = "") {
+void reportXferDemoCheck(XferDemoResult& result, const char* name, bool ok, const char* note) {
   Serial.printf("  [%s%s%s] %s",
                 LOG_COLOR_RESULT(ok),
                 ok ? "PASS" : "FAIL",
@@ -1646,9 +1557,6 @@ void runRandomBench(int count) {
   std::memcpy(shadowWindow, originalWindow, sizeof(shadowWindow));
 
   uint32_t seed = 0x13579BDFU;
-  uint32_t writeElapsedUs = 0;
-  uint32_t readElapsedUs = 0;
-
   uint32_t startUs = micros();
   for (int i = 0; i < count; ++i) {
     const size_t index = static_cast<size_t>(nextRandom(seed) % RANDOM_BENCH_LEN);
@@ -1659,7 +1567,7 @@ void runRandomBench(int count) {
     }
     shadowWindow[index] = value;
   }
-  writeElapsedUs = micros() - startUs;
+  const uint32_t writeElapsedUs = micros() - startUs;
 
   if (!st.ok()) {
     printStatus(st);
@@ -1684,7 +1592,7 @@ void runRandomBench(int count) {
       mismatches++;
     }
   }
-  readElapsedUs = micros() - startUs;
+  const uint32_t readElapsedUs = micros() - startUs;
 
   if (!st.ok()) {
     printStatus(st);
@@ -1901,23 +1809,18 @@ void bindDriver() {
     return;
   }
 
+  const bool presenceOnly = cfg.expectedVariant == MB85RC::DeviceVariant::MB85RC16V;
   MB85RC::DeviceId identity;
-  st = device.readDeviceId(identity);
+  st = presenceOnly ? device.probe() : device.readDeviceId(identity);
   if (st.ok()) {
-    LOGI("Device binding and identity check succeeded");
+    LOGI("Device binding and %s check succeeded", presenceOnly ? "presence" : "identity");
   } else {
-    LOGW("Device identity unavailable; passive binding retained for later owner attempts");
+    LOGW("Device check failed; passive binding retained for later owner attempts");
     printStatus(st);
   }
 }
 
-void processCommand(const String& cmdLine) {
-  String cmd = cmdLine;
-  cmd.trim();
-  if (cmd.length() == 0) {
-    return;
-  }
-
+void processCommand(const String& cmd) {
   if (cmd == "help" || cmd == "?") {
     printHelp();
     return;
@@ -1933,14 +1836,25 @@ void processCommand(const String& cmdLine) {
     return;
   }
 
-  if (cmd == "hs" || cmd == "hs support" || cmd == "hs enter" || cmd == "hs exit") {
-    handleHighSpeedCommand(cmd);
+  if (cmd == "hs" || cmd == "hs support") {
+    printHighSpeedSupport();
     return;
   }
 
-  if (cmd == "sleep" || cmd == "sleep support" ||
-      cmd == "sleep enter" || cmd == "sleep wake") {
-    handleSleepCommand(cmd);
+  if (cmd == "hs enter" || cmd == "hs exit") {
+    printHighSpeedSupport();
+    reportUnsupportedMode();
+    return;
+  }
+
+  if (cmd == "sleep" || cmd == "sleep support") {
+    printSleepSupport();
+    return;
+  }
+
+  if (cmd == "sleep enter" || cmd == "sleep wake") {
+    printSleepSupport();
+    reportUnsupportedMode();
     return;
   }
 
@@ -2348,7 +2262,6 @@ void processCommand(const String& cmdLine) {
     }
     LOGI("Interface reset sequence sent (9 SCL pulses + STOP)");
     bindDriver();
-    LOGI("Current-address tracking cleared; identity check repeated.");
     return;
   }
 

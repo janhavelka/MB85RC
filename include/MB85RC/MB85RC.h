@@ -14,7 +14,7 @@ namespace MB85RC {
 /// @brief Driver state for health monitoring.
 enum class DriverState : uint8_t {
   UNINIT = 0,   ///< bind()/begin() not called or end() called
-  READY = 1,    ///< Bound and last transport operation succeeded
+  READY = 1,    ///< Newly bound or last tracked operation succeeded
   DEGRADED = 2, ///< Bound with one or more consecutive transport failures
   OFFLINE = 3   ///< Diagnostic threshold reached; transport remains owner-admissible
 };
@@ -56,7 +56,7 @@ struct DeviceIdRaw {
 /// counters. It also carries cached health counters and last-error state so
 /// diagnostics do not need a separate bus-touching query.
 struct SettingsSnapshot {
-  bool initialized = false;       ///< True after bind()/begin() succeeds and before end()
+  bool initialized = false;       ///< Binding exists, even if the begin() identity check failed
   DriverState state = DriverState::UNINIT; ///< Current lifecycle/health state.
   bool online = false;            ///< True when bound; health classification never gates I2C.
   uint8_t i2cAddress = cmd::DEFAULT_ADDRESS; ///< Active 7-bit I2C address.
@@ -236,7 +236,7 @@ public:
   // Lifecycle
   // =========================================================================
   
-  /// Bind configuration and an explicit variant without performing I2C.
+  /// Bind configuration for a fixed variant or AUTO without performing I2C.
   ///
   /// Fixed variants become immediately usable for validation, address encoding,
   /// and owner-directed transactions. AUTO remains bound but cannot perform
@@ -288,8 +288,8 @@ public:
   // =========================================================================
   
   /// Check if device is present on the bus (no health tracking).
-  /// Requires a successful bind()/begin() because the active variant and
-  /// configured transport are used. Once AUTO has selected a runtime variant,
+  /// Requires a valid binding, including one retained after a failed identity
+  /// check. A probe cannot select a variant. Once AUTO has selected a variant,
   /// this validates that exact identity rather than accepting another known
   /// family part. This is a diagnostic check only; it does not
   /// initialize, reset, recover, or take ownership of the physical I2C bus.
@@ -625,7 +625,7 @@ public:
   // =========================================================================
   
   /// Read the 3-byte Device ID from the device.
-  /// Uses the reserved I2C addresses 0xF8/0xF9. The read phase must NACK the
+  /// Uses the reserved I2C address bytes 0xF8/0xF9. The read phase must NACK the
   /// final ID byte and STOP; ACK after byte 3 may repeat the ID stream.
   /// Returns INVALID_PARAM when the active variant has no Device ID command.
   /// Under AUTO, an unknown/unsupported identity or a configuration incompatible
@@ -637,7 +637,7 @@ public:
   /// @return Status::Ok() on success
   Status readDeviceId(DeviceId& id);
 
-  /// Read the raw 3-byte Device ID payload from the device.
+  /// Read the raw 3-byte Device ID without validating or selecting a variant.
   /// Returns INVALID_PARAM when the active variant has no Device ID command.
   /// @param raw Output raw Device ID bytes as transmitted on the bus
   /// @return Status::Ok() on success
@@ -941,7 +941,7 @@ private:
   /// Raw I2C write (no health tracking)
   Status _i2cWriteRaw(uint8_t addr, const uint8_t* buf, size_t len,
                       size_t memoryAddressBytes,
-                      WriteCommit* writeCommit = nullptr);
+                      WriteCommit* writeCommit);
 
   /// Raw special I2C operation (no health tracking)
   Status _i2cSpecialRaw(I2cSpecialOp op, const I2cSpecialTransfer& transfer,
@@ -955,11 +955,10 @@ private:
   /// Tracked I2C write to an explicit address (updates health)
   Status _i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t len,
                               size_t memoryAddressBytes,
-                              WriteCommit* writeCommit = nullptr);
+                              WriteCommit* writeCommit);
 
   /// Tracked special I2C operation (updates health)
-  Status _i2cSpecialTracked(I2cSpecialOp op, const I2cSpecialTransfer& transfer,
-                            WriteCommit* writeCommit = nullptr);
+  Status _i2cSpecialTracked(I2cSpecialOp op, const I2cSpecialTransfer& transfer);
 
   /// Validate callback completion counts and map terminal transport codes.
   static Status _mapTransportResult(const TransportResult& result,
@@ -998,17 +997,8 @@ private:
   Status _writeMemory(uint32_t address, const uint8_t* buf, size_t len,
                       WriteCommit* writeCommit = nullptr);
 
-  /// Read Device ID using raw path (for begin/probe)
-  Status _readDeviceIdRaw(DeviceId& id);
-
-  /// Read Device ID using tracked path (for public API)
-  Status _readDeviceIdTracked(DeviceId& id);
-
-  /// Read raw Device ID bytes using raw path
+  /// Shared Device ID transaction for probes and tracked reads.
   Status _readDeviceIdBytesRaw(DeviceIdRaw& raw);
-
-  /// Read raw Device ID bytes using tracked path
-  Status _readDeviceIdBytesTracked(DeviceIdRaw& raw);
 
   /// Validate address is within the active runtime capacity.
   bool _isValidAddress(uint32_t address) const;
@@ -1062,7 +1052,7 @@ private:
                            const uint8_t* constData, uint8_t fillValue,
                            size_t length);
 
-  /// Execute one staged transfer instruction.
+  /// Execute one instruction after pollTransfer() checks the transfer state.
   Status _pollTransferInstruction();
 
   /// Allocate an automatic request ID from the reserved upper-half range.
@@ -1072,8 +1062,10 @@ private:
   // Health Management
   // =========================================================================
   
-  /// Update health counters and state based on operation result.
-  /// Called ONLY from tracked transport wrappers.
+  /// Clear cached identity, health, mode flags and address on bind() or end().
+  void _resetCachedState();
+
+  /// Track transport outcomes, excluding local preflight errors.
   Status _updateHealth(const Status& st);
 
 

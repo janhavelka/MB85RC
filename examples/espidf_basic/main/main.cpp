@@ -8,6 +8,7 @@
  */
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -386,8 +387,6 @@ MB85RC::TransportResult i2cSpecial(
   }
 
   esp_err_t err = ESP_ERR_INVALID_ARG;
-  size_t completedTxBytes = transfer.txLen;
-  size_t completedRxBytes = transfer.rxLen;
   MB85RC::WriteCommit failureCommit = MB85RC::WriteCommit::NOT_APPLICABLE;
   switch (op) {
     case MB85RC::I2cSpecialOp::READ_DEVICE_ID: {
@@ -419,7 +418,7 @@ MB85RC::TransportResult i2cSpecial(
       return MB85RC::TransportResult::Error(MB85RC::TransportCode::IO_ERROR,
                                              ESP_ERR_INVALID_ARG);
   }
-  return mapI2c(err, completedTxBytes, completedRxBytes, failureCommit);
+  return mapI2c(err, transfer.txLen, transfer.rxLen, failureCommit);
 }
 
 esp_err_t initBus() {
@@ -518,9 +517,17 @@ bool parseU32(const char* text, uint32_t* out, const char** tail = nullptr) {
   if (text == nullptr || *text == '\0' || out == nullptr) {
     return false;
   }
+  while (isspace(static_cast<unsigned char>(*text))) {
+    ++text;
+  }
+  if (*text == '-') {
+    return false;
+  }
   char* end = nullptr;
+  errno = 0;
   const unsigned long v = strtoul(text, &end, 0);
-  if (end == text) {
+  if (end == text || errno == ERANGE || v > UINT32_MAX ||
+      (*end != '\0' && !isspace(static_cast<unsigned char>(*end)))) {
     return false;
   }
   while (*end != '\0' && isspace(static_cast<unsigned char>(*end))) {
@@ -552,30 +559,18 @@ bool parseByteList(const char* text, uint8_t* out, size_t maxLen, size_t* outLen
   return *outLen > 0U;
 }
 
-void printConfirmationRequired(const char* command, const char* effect, const char* confirmedForm) {
-  printf("%s\n", effect);
+void printConfirmationRequired(const char* command, const char* effect) {
+  puts(effect);
   puts("Confirmation required because this command changes FRAM contents.");
-  printf("Use exactly: %s\n", confirmedForm);
-  printf("Requested command: %s\n", command);
-}
-
-void formatWriteConfirmation(uint32_t addr, const uint8_t* data, size_t dataLen,
-                             char* out, size_t outLen) {
-  if (out == nullptr || outLen == 0U) {
+  // Preserve the supplied arguments. Expanding every byte to hex can turn
+  // a valid write into a truncated (but still executable) confirmation.
+  if (strlen(command) + 3U > LINE_LEN) {  // '!', newline and terminator
+    puts("Command too long to confirm. Use a shorter command.");
     return;
   }
-  int written = snprintf(out, outLen, "write! 0x%lX", static_cast<unsigned long>(addr));
-  size_t used = (written > 0) ? static_cast<size_t>(written) : 0U;
-  for (size_t i = 0; i < dataLen && used < outLen; ++i) {
-    written = snprintf(out + used, outLen - used, " 0x%02X", static_cast<unsigned>(data[i]));
-    if (written <= 0) {
-      break;
-    }
-    used += static_cast<size_t>(written);
-  }
-  if (used >= outLen) {
-    out[outLen - 1U] = '\0';
-  }
+  const size_t nameLen = strcspn(command, " ");
+  printf("Use exactly: %.*s!%s\n", static_cast<int>(nameLen), command, command + nameLen);
+  printf("Requested command: %s\n", command);
 }
 
 MB85RC::Status beginDriver() {
@@ -718,22 +713,15 @@ void printHighSpeedSupport() {
 
 void handleHighSpeedCommand(const char* full) {
   printHighSpeedSupport();
-  if (strcmp(full, "hs") == 0 || strcmp(full, "hs support") == 0) {
-    return;
-  }
   if (strcmp(full, "hs enter") == 0) {
     MB85RC::Status st = gFram.enterHighSpeedMode();
     printStatus("hs enter", st);
     if (st.ok()) {
       puts("High-speed transfer mode requested; entry prefix is sent with each memory transfer.");
     }
-    return;
-  }
-  if (strcmp(full, "hs exit") == 0) {
+  } else if (strcmp(full, "hs exit") == 0) {
     printStatus("hs exit", gFram.exitHighSpeedMode());
-    return;
   }
-  puts("Usage: hs | hs support | hs enter | hs exit");
 }
 
 void printSleepSupport() {
@@ -750,9 +738,6 @@ void printSleepSupport() {
 
 void handleSleepCommand(const char* full) {
   printSleepSupport();
-  if (strcmp(full, "sleep") == 0 || strcmp(full, "sleep support") == 0) {
-    return;
-  }
   if (strcmp(full, "sleep enter") == 0) {
     printStatus("sleep enter", gFram.enterSleep());
     return;
@@ -767,7 +752,6 @@ void handleSleepCommand(const char* full) {
     }
     return;
   }
-  puts("Usage: sleep | sleep support | sleep enter | sleep wake");
 }
 
 void dumpMemory(uint32_t addr, uint32_t len) {
@@ -856,7 +840,6 @@ void stringsMemory(uint32_t addr, uint32_t len, uint32_t minLen) {
         if (runLen == 0U) {
           runStart = cursor + static_cast<uint32_t>(i);
           previewLen = 0;
-          preview[0] = '\0';
         }
         if (previewLen < sizeof(preview) - 1U) {
           preview[previewLen++] = static_cast<char>(b);
@@ -1074,7 +1057,7 @@ void runRwSuite() {
               diagnostic::restoreVerified(gFram, RW_SUITE_ADDR, original, sizeof(original)));
 }
 
-void printXferCheck(const char* name, bool ok, const char* note = "") {
+void printXferCheck(const char* name, bool ok, const char* note) {
   printf("xfer_demo %s: %s", name, ok ? "PASS" : "FAIL");
   if (note != nullptr && note[0] != '\0') {
     printf(" (%s)", note);
@@ -1399,58 +1382,34 @@ void handleCommand(char* line) {
       printf("Usage: verify <addr> <byte> [byte...] (max %u bytes)\n",
              static_cast<unsigned>(CLI_DATA_MAX));
     }
-  } else if (strncmp(full, "write ", 6) == 0) {
+  } else if (strncmp(full, "write ", 6) == 0 || strncmp(full, "write! ", 7) == 0) {
+    const bool confirmed = full[5] == '!';
     uint32_t addr = 0;
     const char* tail = nullptr;
     uint8_t data[CLI_DATA_MAX] = {};
     size_t dataLen = 0;
-    if (parseU32(full + 6, &addr, &tail) && parseByteList(tail, data, sizeof(data), &dataLen)) {
-      char confirmed[LINE_LEN];
-      formatWriteConfirmation(addr, data, dataLen, confirmed, sizeof(confirmed));
-      printConfirmationRequired(full, "Would write byte(s) to FRAM.", confirmed);
-    } else {
-      printf("Usage: write <addr> <byte> [byte...] (max %u bytes)\n",
-             static_cast<unsigned>(CLI_DATA_MAX));
-    }
-  } else if (strncmp(full, "write! ", 7) == 0) {
-    uint32_t addr = 0;
-    const char* tail = nullptr;
-    uint8_t data[CLI_DATA_MAX] = {};
-    size_t dataLen = 0;
-    if (parseU32(full + 7, &addr, &tail) && parseByteList(tail, data, sizeof(data), &dataLen)) {
+    if (!parseU32(full + (confirmed ? 7 : 6), &addr, &tail) ||
+        !parseByteList(tail, data, sizeof(data), &dataLen)) {
+      printf("Usage: write%s <addr> <byte> [byte...] (max %u bytes)\n",
+             confirmed ? "!" : "", static_cast<unsigned>(CLI_DATA_MAX));
+    } else if (confirmed) {
       printStatus("write!", gFram.write(addr, data, dataLen));
     } else {
-      printf("Usage: write! <addr> <byte> [byte...] (max %u bytes)\n",
-             static_cast<unsigned>(CLI_DATA_MAX));
+      printConfirmationRequired(full, "Would write byte(s) to FRAM.");
     }
-  } else if (strncmp(full, "fill ", 5) == 0) {
+  } else if (strncmp(full, "fill ", 5) == 0 || strncmp(full, "fill! ", 6) == 0) {
+    const bool confirmed = full[4] == '!';
     uint32_t addr = 0;
     uint32_t value = 0;
     uint32_t len = 0;
     const char* tail = nullptr;
-    const char* tail2 = nullptr;
-    if (parseU32(full + 5, &addr, &tail) && parseU32(tail, &value, &tail2) &&
-        parseU32(tail2, &len)) {
-      char confirmed[96];
-      snprintf(confirmed, sizeof(confirmed), "fill! 0x%lX 0x%02lX %lu",
-               static_cast<unsigned long>(addr),
-               static_cast<unsigned long>(value & 0xFFU),
-               static_cast<unsigned long>(len));
-      printConfirmationRequired(full, "Would fill a FRAM range with one byte value.", confirmed);
-    } else {
-      puts("Usage: fill <addr> <value> <len>");
-    }
-  } else if (strncmp(full, "fill! ", 6) == 0) {
-    uint32_t addr = 0;
-    uint32_t value = 0;
-    uint32_t len = 0;
-    const char* tail = nullptr;
-    const char* tail2 = nullptr;
-    if (parseU32(full + 6, &addr, &tail) && parseU32(tail, &value, &tail2) &&
-        parseU32(tail2, &len)) {
+    if (!parseU32(full + (confirmed ? 6 : 5), &addr, &tail) ||
+        !parseU32(tail, &value, &tail) || value > 0xFFU || !parseU32(tail, &len)) {
+      printf("Usage: fill%s <addr> <value> <len>\n", confirmed ? "!" : "");
+    } else if (confirmed) {
       printStatus("fill!", gFram.fill(addr, static_cast<uint8_t>(value), len));
     } else {
-      puts("Usage: fill! <addr> <value> <len>");
+      printConfirmationRequired(full, "Would fill a FRAM range with one byte value.");
     }
   } else if (strcmp(full, "verbose") == 0) {
     printf("verbose=%d\n", gVerbose ? 1 : 0);
@@ -1463,32 +1422,22 @@ void handleCommand(char* line) {
     printVariants();
   } else if (strcmp(full, "selftest") == 0) {
     printConfirmationRequired(full,
-                              "Would run a write/read/restore self-test at address 0x000000.",
-                              "selftest!");
+                              "Would run a write/read/restore self-test at address 0x000000.");
   } else if (strcmp(full, "selftest!") == 0) {
     runSelfTest();
   } else if (strcmp(full, "rw_suite") == 0) {
     printConfirmationRequired(full,
-                              "Would run a write/fill/verify suite in a scratch FRAM range.",
-                              "rw_suite!");
+                              "Would run a write/fill/verify suite in a scratch FRAM range.");
   } else if (strcmp(full, "rw_suite!") == 0) {
     runRwSuite();
   } else if (strcmp(full, "xfer_demo") == 0) {
     printConfirmationRequired(full,
-                              "Would run poll-chunked read/write/fill/verify operations in a scratch FRAM range.",
-                              "xfer_demo!");
+                              "Would run poll-chunked read/write/fill/verify operations in a scratch FRAM range.");
   } else if (strcmp(full, "xfer_demo!") == 0) {
     runXferDemo();
   } else if (strcmp(full, "stress") == 0 || strncmp(full, "stress ", 7) == 0) {
-    char confirmed[32];
-    if (strncmp(full, "stress ", 7) == 0) {
-      snprintf(confirmed, sizeof(confirmed), "stress! %s", full + 7);
-    } else {
-      snprintf(confirmed, sizeof(confirmed), "stress!");
-    }
     printConfirmationRequired(full,
-                              "Would run repeated writes and reads at address 0x000000.",
-                              confirmed);
+                              "Would run repeated writes and reads at address 0x000000.");
   } else if (strcmp(full, "stress!") == 0 || strncmp(full, "stress! ", 8) == 0) {
     uint32_t count = DEFAULT_STRESS_COUNT;
     if (strncmp(full, "stress! ", 8) == 0 && !parseU32(full + 8, &count)) {
@@ -1497,15 +1446,8 @@ void handleCommand(char* line) {
       runStress(count);
     }
   } else if (strcmp(full, "stress_mix") == 0 || strncmp(full, "stress_mix ", 11) == 0) {
-    char confirmed[40];
-    if (strncmp(full, "stress_mix ", 11) == 0) {
-      snprintf(confirmed, sizeof(confirmed), "stress_mix! %s", full + 11);
-    } else {
-      snprintf(confirmed, sizeof(confirmed), "stress_mix!");
-    }
     printConfirmationRequired(full,
-                              "Would run repeated mixed writes/fills/verifies in a scratch FRAM range.",
-                              confirmed);
+                              "Would run repeated mixed writes/fills/verifies in a scratch FRAM range.");
   } else if (strcmp(full, "stress_mix!") == 0 || strncmp(full, "stress_mix! ", 12) == 0) {
     uint32_t count = DEFAULT_STRESS_COUNT;
     if (strncmp(full, "stress_mix! ", 12) == 0 && !parseU32(full + 12, &count)) {
@@ -1514,15 +1456,8 @@ void handleCommand(char* line) {
       runStressMix(count);
     }
   } else if (strcmp(full, "randbench") == 0 || strncmp(full, "randbench ", 10) == 0) {
-    char confirmed[40];
-    if (strncmp(full, "randbench ", 10) == 0) {
-      snprintf(confirmed, sizeof(confirmed), "randbench! %s", full + 10);
-    } else {
-      snprintf(confirmed, sizeof(confirmed), "randbench!");
-    }
     printConfirmationRequired(full,
-                              "Would run random write/read timing in a scratch FRAM range.",
-                              confirmed);
+                              "Would run random write/read timing in a scratch FRAM range.");
   } else if (strcmp(full, "randbench!") == 0 || strncmp(full, "randbench! ", 11) == 0) {
     uint32_t count = DEFAULT_STRESS_COUNT;
     if (strncmp(full, "randbench! ", 11) == 0 && !parseU32(full + 11, &count)) {
@@ -1532,8 +1467,7 @@ void handleCommand(char* line) {
     }
   } else if (strcmp(full, "typed_demo") == 0) {
     printConfirmationRequired(full,
-                              "Would write fixed-width typed demo bytes in a scratch FRAM range.",
-                              "typed_demo!");
+                              "Would write fixed-width typed demo bytes in a scratch FRAM range.");
   } else if (strcmp(full, "typed_demo!") == 0) {
     runTypedDemo();
   } else {
@@ -1558,7 +1492,16 @@ extern "C" void app_main(void) {
     // async I2C or write-delay work. It only advances Sleep wake state from
     // caller-supplied time. Do not copy this loop as a scheduler template.
     if (fgets(line, sizeof(line), stdin) != nullptr) {
-      handleCommand(line);
+      if (strchr(line, '\n') == nullptr && strlen(line) == sizeof(line) - 1U) {
+        // Discard the whole line so neither half can execute as a command.
+        int ch;
+        do {
+          ch = getchar();
+        } while (ch != '\n' && ch != EOF);
+        puts("Command too long. Use a shorter command.");
+      } else {
+        handleCommand(line);
+      }
     }
     gFram.tick(nowMs(nullptr));
     vTaskDelay(pdMS_TO_TICKS(1));

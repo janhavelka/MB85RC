@@ -66,7 +66,7 @@ static constexpr uint16_t SLEEP_RECOVERY_US = 400U;
 /// Maximum documented High-speed-mode bus rate for capable local variants.
 static constexpr uint32_t HIGH_SPEED_BUS_HZ = 3400000UL;
 
-/// Fast Mode Plus bus rate, documented by every supported local variant.
+/// Fast Mode Plus rate. Check the variant's supply voltage requirements.
 static constexpr uint32_t NORMAL_BUS_HZ = 1000000UL;
 
 /// Fast Mode bus rate.
@@ -247,15 +247,15 @@ static constexpr uint32_t MEMORY_SIZE_MB85RC1MT = 131072UL;
 static constexpr uint32_t MAX_MEM_ADDRESS_MB85RC1MT = 0x1FFFFUL;
 
 /// Legacy memory size alias for MB85RC256V (32,768 = 256 Kbit / 8)
-static constexpr uint16_t MEMORY_SIZE = 32768;
+static constexpr uint16_t MEMORY_SIZE = MEMORY_SIZE_MB85RC256V;
 
 /// Legacy maximum valid memory address alias for MB85RC256V (0x0000-0x7FFF)
-static constexpr uint16_t MAX_MEM_ADDRESS = 0x7FFF;
+static constexpr uint16_t MAX_MEM_ADDRESS = MAX_MEM_ADDRESS_MB85RC256V;
 
 /// Legacy address mask alias for the MB85RC256V high byte
-static constexpr uint8_t ADDR_HIGH_MASK = 0x7F;
+static constexpr uint8_t ADDR_HIGH_MASK = ADDR_HIGH_MASK_MB85RC256V;
 
-/// Number of address bytes sent per transaction
+/// Maximum number of memory address bytes in a transaction
 static constexpr uint8_t ADDRESS_BYTES = 2;
 
 // ============================================================================

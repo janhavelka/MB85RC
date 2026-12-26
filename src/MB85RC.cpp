@@ -11,17 +11,6 @@
 namespace MB85RC {
 namespace {
 
-void parseDeviceId(const uint8_t (&raw)[cmd::DEVICE_ID_LEN], DeviceId& id) {
-  id.manufacturerId = static_cast<uint16_t>((raw[0] << 4) | (raw[1] >> 4));
-  id.productId = static_cast<uint16_t>(((raw[1] & 0x0F) << 8) | raw[2]);
-  id.densityCode = static_cast<uint8_t>((id.productId >> 8) & 0x0F);
-  const cmd::VariantInfo* variant =
-      (id.manufacturerId == cmd::MANUFACTURER_ID)
-          ? cmd::findVariantByProductId(id.productId)
-          : nullptr;
-  id.variant = (variant != nullptr) ? variant->variant : DeviceVariant::AUTO;
-}
-
 const cmd::VariantInfo* variantForExpected(DeviceVariant expected) {
   for (size_t i = 0; i < cmd::VARIANT_COUNT; ++i) {
     if (cmd::KNOWN_VARIANTS[i].variant == expected) {
@@ -164,8 +153,8 @@ Status MB85RC::bind(const Config& config) {
   if (!isValidHighSpeedMasterCode(config.highSpeedMasterCode)) {
     return Status::Error(Err::INVALID_CONFIG, "High-speed master code must be 0x08-0x0F");
   }
-  if (config.expectedVariant != DeviceVariant::AUTO &&
-      variantForExpected(config.expectedVariant) == nullptr) {
+  const cmd::VariantInfo* explicitVariant = variantForExpected(config.expectedVariant);
+  if (config.expectedVariant != DeviceVariant::AUTO && explicitVariant == nullptr) {
     return Status::Error(Err::INVALID_CONFIG, "Unsupported expected variant");
   }
   if (config.expectedVariant == DeviceVariant::AUTO &&
@@ -173,7 +162,6 @@ Status MB85RC::bind(const Config& config) {
     return Status::Error(Err::INVALID_CONFIG,
                          "AUTO requires Device ID special transport");
   }
-  const cmd::VariantInfo* explicitVariant = variantForExpected(config.expectedVariant);
   if (explicitVariant != nullptr && !isSupportedRuntimeVariant(*explicitVariant)) {
     return Status::Error(Err::INVALID_CONFIG, "Expected variant not supported by driver");
   }
@@ -202,29 +190,12 @@ Status MB85RC::bind(const Config& config) {
   }
 
   _transfer = TransferJob{};
-  _variant = nullptr;
-  _deviceId = DeviceId{};
-  _initialized = false;
-  _driverState = DriverState::UNINIT;
-  _lastOkMs = 0;
-  _lastErrorMs = 0;
-  _lastError = Status::Ok();
-  _consecutiveFailures = 0;
-  _totalFailures = 0;
-  _totalSuccess = 0;
-  _highSpeedModeEnabled = false;
-  _sleepState = SleepState::AWAKE;
-  _sleepWakeReadyMs = 0;
-  _currentAddressKnown = false;
-  _currentAddress = 0;
-
   // The input can be our own getConfig() reference. Keep it intact until assignment.
   _config = config;
   _variant = explicitVariant;
-
-  // Establish a passive binding. Identity and presence checks are explicit.
   _initialized = true;
   _driverState = DriverState::READY;
+  _resetCachedState();
 
   return Status::Ok();
 }
@@ -263,9 +234,13 @@ void MB85RC::end() {
   }
   _config = Config{};
   _variant = nullptr;
-  _deviceId = DeviceId{};
   _initialized = false;
   _driverState = DriverState::UNINIT;
+  _resetCachedState();
+}
+
+void MB85RC::_resetCachedState() {
+  _deviceId = DeviceId{};
   _lastOkMs = 0;
   _lastErrorMs = 0;
   _lastError = Status::Ok();
@@ -502,20 +477,15 @@ Status MB85RC::probe() {
   }
   if (_variant != nullptr && !_variant->hasDeviceId) {
     uint8_t scratch = 0;
-    Status st = _readMemoryRaw(0, &scratch, 1);
-    _currentAddressKnown = false;
-    _currentAddress = 0;
-    if (!st.ok()) {
-      return st;
-    }
-    return Status::Ok();
+    return _readMemoryRaw(0, &scratch, 1);
   }
 
-  DeviceId id;
-  Status st = _readDeviceIdRaw(id);
+  DeviceIdRaw raw;
+  Status st = _readDeviceIdBytesRaw(raw);
   if (!st.ok()) {
     return st;
   }
+  const DeviceId id = decodeDeviceId(raw);
   if (_variant != nullptr) {
     return _validateActiveDeviceId(id);
   }
@@ -816,21 +786,12 @@ WriteResult MB85RC::fillDetailed(uint32_t address, uint8_t value, size_t len) {
 // ===========================================================================
 
 Status MB85RC::readDeviceId(DeviceId& id) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not bound");
-  }
-  Status busy = _ensureNoTransferActive();
-  if (!busy.ok()) {
-    return busy;
-  }
-  if (_variant != nullptr && !_variant->hasDeviceId) {
-    return Status::Error(Err::INVALID_PARAM, "Active variant has no Device ID");
-  }
-
-  Status st = _readDeviceIdTracked(id);
+  DeviceIdRaw raw;
+  Status st = readDeviceIdRaw(raw);
   if (!st.ok()) {
     return st;
   }
+  id = decodeDeviceId(raw);
 
   if (_config.expectedVariant == DeviceVariant::AUTO) {
     st = _selectVariant(id);
@@ -841,25 +802,6 @@ Status MB85RC::readDeviceId(DeviceId& id) {
       _currentAddressKnown = false;
       _currentAddress = 0;
       return st;
-    }
-    st = validateBaseAddressForVariant(_config.i2cAddress, *_variant);
-    if (!st.ok()) {
-      _variant = nullptr;
-      _deviceId = DeviceId{};
-      _highSpeedModeEnabled = false;
-      _currentAddressKnown = false;
-      _currentAddress = 0;
-      return st;
-    }
-    if (_config.sleepRecoveryUs != 0U && _variant->supportsSleepMode &&
-        _config.sleepRecoveryUs < _variant->sleepRecoveryUs) {
-      _variant = nullptr;
-      _deviceId = DeviceId{};
-      _highSpeedModeEnabled = false;
-      _currentAddressKnown = false;
-      _currentAddress = 0;
-      return Status::Error(Err::INVALID_CONFIG,
-                           "Sleep recovery time below datasheet tREC");
     }
   } else {
     st = _validateActiveDeviceId(id);
@@ -884,12 +826,20 @@ Status MB85RC::readDeviceIdRaw(DeviceIdRaw& raw) {
     return Status::Error(Err::INVALID_PARAM, "Active variant has no Device ID");
   }
 
-  return _readDeviceIdBytesTracked(raw);
+  return _updateHealth(_readDeviceIdBytesRaw(raw));
 }
 
 DeviceId MB85RC::decodeDeviceId(const DeviceIdRaw& raw) {
   DeviceId id;
-  parseDeviceId(raw.bytes, id);
+  id.manufacturerId = static_cast<uint16_t>((raw.bytes[0] << 4) | (raw.bytes[1] >> 4));
+  id.productId = static_cast<uint16_t>(((raw.bytes[1] & 0x0F) << 8) | raw.bytes[2]);
+  id.densityCode = static_cast<uint8_t>((id.productId >> 8) & 0x0F);
+  if (id.manufacturerId == cmd::MANUFACTURER_ID) {
+    const cmd::VariantInfo* variant = cmd::findVariantByProductId(id.productId);
+    if (variant != nullptr) {
+      id.variant = variant->variant;
+    }
+  }
   return id;
 }
 
@@ -1239,7 +1189,7 @@ Status MB85RC::pollTransfer(uint32_t nowMs, uint8_t maxInstructions) {
     budget = cmd::MAX_TRANSFER_INSTRUCTIONS_PER_POLL;
   }
 
-  while (budget > 0U && _transferBusy()) {
+  while (budget > 0U) {
     Status st = _pollTransferInstruction();
     if (st.inProgress()) {
       _transfer.result.status = st;
@@ -1277,7 +1227,7 @@ Status MB85RC::takeTransferResult(TransferResult& out) {
 }
 
 Status MB85RC::resumeVerifiedWrite(uint32_t requestId) {
-  if (!_transferBusy() || _transfer.result.kind != TransferKind::VERIFIED_WRITE ||
+  if (_transfer.result.kind != TransferKind::VERIFIED_WRITE ||
       _transfer.result.state != TransferState::WAITING_FOR_RECONCILIATION) {
     return Status::Error(Err::INVALID_PARAM,
                          "Verified write is not awaiting reconciliation");
@@ -1293,9 +1243,6 @@ Status MB85RC::resumeVerifiedWrite(uint32_t requestId) {
 }
 
 Status MB85RC::cancelTransfer() {
-  if (!_transferBusy()) {
-    return Status::Error(Err::NO_RESULT, "No active transfer to cancel");
-  }
   return cancelTransfer(_transfer.result.requestId);
 }
 
@@ -1407,41 +1354,18 @@ Status MB85RC::_i2cSpecialRaw(I2cSpecialOp op, const I2cSpecialTransfer& transfe
 
 Status MB85RC::_i2cWriteReadTrackedAddr(uint8_t addr, const uint8_t* txBuf, size_t txLen,
                                         uint8_t* rxBuf, size_t rxLen) {
-  Status ready = _ensureAwakeForI2c();
-  if (!ready.ok()) {
-    return ready;
-  }
-
-  if ((txLen > 0 && txBuf == nullptr) || (rxLen > 0 && rxBuf == nullptr) ||
-      (txLen == 0 && rxLen == 0)) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid I2C buffer");
-  }
-
-  Status st = _i2cWriteReadRaw(addr, txBuf, txLen, rxBuf, rxLen);
-  return _updateHealth(st);
+  return _updateHealth(_i2cWriteReadRaw(addr, txBuf, txLen, rxBuf, rxLen));
 }
 
 Status MB85RC::_i2cWriteTrackedAddr(uint8_t addr, const uint8_t* buf, size_t len,
                                     size_t memoryAddressBytes,
                                     WriteCommit* writeCommit) {
-  Status ready = _ensureAwakeForI2c();
-  if (!ready.ok()) {
-    return ready;
-  }
-
-  if (buf == nullptr || len == 0) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid I2C buffer");
-  }
-
-  Status st = _i2cWriteRaw(addr, buf, len, memoryAddressBytes, writeCommit);
-  return _updateHealth(st);
+  return _updateHealth(_i2cWriteRaw(addr, buf, len, memoryAddressBytes, writeCommit));
 }
 
 Status MB85RC::_i2cSpecialTracked(I2cSpecialOp op,
-                                  const I2cSpecialTransfer& transfer,
-                                  WriteCommit* writeCommit) {
-  Status st = _i2cSpecialRaw(op, transfer, writeCommit);
-  return _updateHealth(st);
+                                  const I2cSpecialTransfer& transfer) {
+  return _updateHealth(_i2cSpecialRaw(op, transfer));
 }
 
 Status MB85RC::_mapTransportResult(const TransportResult& result,
@@ -1607,21 +1531,10 @@ Status MB85RC::_requestTransfer(uint32_t requestId, TransferKind kind,
   _transfer.data = data;
   _transfer.constData = constData;
   _transfer.fillValue = fillValue;
-  _transfer.offset = 0;
   return Status::Ok();
 }
 
 Status MB85RC::_pollTransferInstruction() {
-  if (!_transferBusy()) {
-    return _transfer.result.status;
-  }
-  if (_transfer.result.state == TransferState::WAITING_FOR_RECONCILIATION) {
-    return _transfer.result.status;
-  }
-  if (_transfer.offset >= _transfer.result.bytesRequested) {
-    return Status::Ok();
-  }
-
   const uint32_t chunkAddress =
       _transfer.result.address + static_cast<uint32_t>(_transfer.offset);
   size_t chunk = _transfer.result.bytesRequested - _transfer.offset;
@@ -1722,8 +1635,7 @@ Status MB85RC::_pollTransferInstruction() {
             _transfer.result.verifyStatus =
                 Status::Error(Err::VERIFY_MISMATCH, "Verify mismatch",
                               static_cast<int32_t>(mismatch));
-            return Status::Error(Err::VERIFY_MISMATCH, "Verify mismatch",
-                                 static_cast<int32_t>(mismatch));
+            return _transfer.result.verifyStatus;
           }
         }
         _transfer.offset += chunk;
@@ -1819,7 +1731,7 @@ Status MB85RC::_readMemory(uint32_t address, uint8_t* buf, size_t len) {
     return Status::Error(Err::INVALID_PARAM, "Read chunk too large");
   }
 
-  // Random Read: [S] [addr W] [addrHi] [addrLo] [Sr] [addr R] [data...] [NACK] [P]
+  // Random read uses a one- or two-byte memory address before the repeated START.
   // The transport write-read callback handles the repeated start internally.
   EncodedMemoryAddress enc;
   Status st = _encodeMemoryAddress(address, enc);
@@ -1851,8 +1763,7 @@ Status MB85RC::_readMemoryRaw(uint32_t address, uint8_t* buf, size_t len) {
   }
 
   st = _i2cWriteReadRaw(enc.i2cAddress, enc.bytes, enc.len, buf, len);
-  // Raw memory reads bypass normal cache advancement; do not leave a possibly
-  // stale current-address pointer behind after probe/begin diagnostics.
+  // A presence probe moves the hardware pointer without seeding the cache.
   _currentAddressKnown = false;
   _currentAddress = 0;
   return st;
@@ -1860,7 +1771,7 @@ Status MB85RC::_readMemoryRaw(uint32_t address, uint8_t* buf, size_t len) {
 
 Status MB85RC::_writeMemory(uint32_t address, const uint8_t* buf, size_t len,
                             WriteCommit* writeCommit) {
-  // Byte/Sequential Write: [S] [addr W] [addrHi] [addrLo] [data...] [P]
+  // The write payload starts with the variant's one- or two-byte address.
   // No write delay needed - FRAM writes immediately.
   if (buf == nullptr || len == 0) {
     return Status::Error(Err::INVALID_PARAM, "Invalid write buffer");
@@ -1891,28 +1802,6 @@ Status MB85RC::_writeMemory(uint32_t address, const uint8_t* buf, size_t len,
   return st;
 }
 
-Status MB85RC::_readDeviceIdRaw(DeviceId& id) {
-  DeviceIdRaw raw;
-  Status st = _readDeviceIdBytesRaw(raw);
-  if (!st.ok()) {
-    return st;
-  }
-
-  parseDeviceId(raw.bytes, id);
-  return Status::Ok();
-}
-
-Status MB85RC::_readDeviceIdTracked(DeviceId& id) {
-  DeviceIdRaw raw;
-  Status st = _readDeviceIdBytesTracked(raw);
-  if (!st.ok()) {
-    return st;
-  }
-
-  parseDeviceId(raw.bytes, id);
-  return Status::Ok();
-}
-
 Status MB85RC::_readDeviceIdBytesRaw(DeviceIdRaw& raw) {
   // Device ID Read uses reserved I2C addresses:
   //   [S] [0xF8] [ACK] [device_addr_word] [ACK]
@@ -1928,17 +1817,6 @@ Status MB85RC::_readDeviceIdBytesRaw(DeviceIdRaw& raw) {
   I2cSpecialTransfer transfer = _specialTransfer(
       _config.i2cAddress, txBuf, 1, raw.bytes, cmd::DEVICE_ID_LEN);
   return _i2cSpecialRaw(I2cSpecialOp::READ_DEVICE_ID, transfer);
-}
-
-Status MB85RC::_readDeviceIdBytesTracked(DeviceIdRaw& raw) {
-  const uint8_t txBuf[1] = { static_cast<uint8_t>(_config.i2cAddress << 1) };
-  Status ready = _ensureAwakeForI2c();
-  if (!ready.ok()) {
-    return ready;
-  }
-  I2cSpecialTransfer transfer = _specialTransfer(
-      _config.i2cAddress, txBuf, 1, raw.bytes, cmd::DEVICE_ID_LEN);
-  return _i2cSpecialTracked(I2cSpecialOp::READ_DEVICE_ID, transfer);
 }
 
 bool MB85RC::_isValidAddress(uint32_t address) const {
@@ -2026,6 +1904,14 @@ Status MB85RC::_selectVariant(const DeviceId& id) {
   if (!isSupportedRuntimeVariant(*selected)) {
     return Status::Error(Err::DEVICE_ID_MISMATCH, "Unsupported Device ID product",
                          deviceIdDetail(id));
+  }
+  Status addressStatus = validateBaseAddressForVariant(_config.i2cAddress, *selected);
+  if (!addressStatus.ok()) {
+    return addressStatus;
+  }
+  if (_config.sleepRecoveryUs != 0U && selected->supportsSleepMode &&
+      _config.sleepRecoveryUs < selected->sleepRecoveryUs) {
+    return Status::Error(Err::INVALID_CONFIG, "Sleep recovery time below datasheet tREC");
   }
 
   if (_variant != selected) {
@@ -2126,10 +2012,6 @@ Status MB85RC::_updateHealth(const Status& st) {
   if (!_initialized) {
     return st;
   }
-  if (st.inProgress()) {
-    return st;
-  }
-
   if (!st.ok() && !shouldTrackHealthFailure(st.code)) {
     return st;
   }
