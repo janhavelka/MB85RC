@@ -5217,6 +5217,109 @@ void test_begin_failure_retains_binding_for_later_identity_attempt() {
   TEST_ASSERT_EQUAL_HEX16(cmd::PRODUCT_ID_MB85RC64TA, id.productId);
 }
 
+void assertSameConfig(const Config& expected, const Config& actual) {
+  TEST_ASSERT_EQUAL_HEX8(expected.i2cAddress, actual.i2cAddress);
+  TEST_ASSERT_TRUE(expected.i2cWrite == actual.i2cWrite);
+  TEST_ASSERT_TRUE(expected.i2cWriteRead == actual.i2cWriteRead);
+  TEST_ASSERT_TRUE(expected.i2cSpecial == actual.i2cSpecial);
+  TEST_ASSERT_EQUAL_PTR(expected.i2cUser, actual.i2cUser);
+  TEST_ASSERT_TRUE(expected.nowMs == actual.nowMs);
+  TEST_ASSERT_EQUAL_PTR(expected.timeUser, actual.timeUser);
+  TEST_ASSERT_EQUAL_UINT32(expected.i2cTimeoutMs, actual.i2cTimeoutMs);
+  TEST_ASSERT_TRUE(expected.maxTxBytes == actual.maxTxBytes);
+  TEST_ASSERT_TRUE(expected.maxRxBytes == actual.maxRxBytes);
+  TEST_ASSERT_EQUAL_HEX8(expected.highSpeedMasterCode, actual.highSpeedMasterCode);
+  TEST_ASSERT_EQUAL_UINT16(expected.sleepRecoveryUs, actual.sleepRecoveryUs);
+  TEST_ASSERT_TRUE(expected.expectedVariant == actual.expectedVariant);
+  TEST_ASSERT_EQUAL_UINT8(expected.offlineThreshold, actual.offlineThreshold);
+}
+
+void check64TaRebind(bool useBegin, bool useGetter) {
+  FakeBus bus;
+  MB85RC::MB85RC dev;
+  Config cfg = make64TaConfig(bus);
+  cfg.i2cAddress = 0x52U;
+  cfg.maxTxBytes = 32U;
+  cfg.maxRxBytes = 16U;
+  cfg.highSpeedMasterCode = 0x0BU;
+  cfg.sleepRecoveryUs = 1500U;
+  TEST_ASSERT_TRUE(dev.bind(cfg).ok());
+  TEST_ASSERT_TRUE(dev.writeByte(0U, 0xABU).ok());
+  const Config expected = dev.getConfig();
+  const uint32_t before = busTraffic(bus);
+  Status st;
+  if (useBegin) {
+    st = useGetter ? dev.begin(dev.getConfig()) : dev.begin(expected);
+  } else {
+    st = useGetter ? dev.bind(dev.getConfig()) : dev.bind(expected);
+  }
+  TEST_ASSERT_TRUE(st.ok());
+  assertSameConfig(expected, dev.getConfig());
+  TEST_ASSERT_TRUE(dev.isInitialized());
+  TEST_ASSERT_EQUAL_UINT32(before + (useBegin ? 1U : 0U), busTraffic(bus));
+  TEST_ASSERT_EQUAL_UINT32(useBegin ? 1U : 0U, bus.specialCalls);
+  TEST_ASSERT_EQUAL_UINT32(useBegin ? 1U : 0U, dev.totalSuccess());
+  SettingsSnapshot settings;
+  TEST_ASSERT_TRUE(dev.getSettings(settings).ok());
+  TEST_ASSERT_FALSE(settings.currentAddressKnown);
+  TEST_ASSERT_TRUE(settings.activeVariant == DeviceVariant::MB85RC64TA);
+  if (useBegin) {
+    TEST_ASSERT_TRUE(bus.lastSpecialOp == I2cSpecialOp::READ_DEVICE_ID);
+    TEST_ASSERT_EQUAL_HEX8(0x52U, bus.lastI2cAddress);
+  }
+
+  uint8_t value = 0U;
+  TEST_ASSERT_TRUE(dev.readByte(0U, value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0xABU, value);
+  TEST_ASSERT_EQUAL_HEX8(0x52U, bus.lastI2cAddress);
+  TEST_ASSERT_TRUE(dev.writeByte(0U, 0xCDU).ok());
+  TEST_ASSERT_EQUAL_HEX8(0xCDU, bus.mem[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x52U, bus.lastI2cAddress);
+}
+
+void test_bind_from_cached_config_matches_copy_without_io() {
+  for (bool useGetter : {false, true}) {
+    check64TaRebind(/*useBegin=*/false, useGetter);
+  }
+}
+
+void test_begin_from_cached_config_matches_copy_with_one_identity_read() {
+  for (bool useGetter : {false, true}) {
+    check64TaRebind(/*useBegin=*/true, useGetter);
+  }
+}
+
+void test_begin_from_cached_config_probes_no_id_variant_once() {
+  FakeBus bus;
+  MB85RC::MB85RC dev;
+  TEST_ASSERT_TRUE(dev.bind(makeVariantConfig(bus, DeviceVariant::MB85RC16V)).ok());
+  TEST_ASSERT_TRUE(dev.begin(dev.getConfig()).ok());
+  TEST_ASSERT_EQUAL_UINT32(1U, busTraffic(bus));
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.lastRxLen);
+  TEST_ASSERT_EQUAL_HEX8(0x50U, bus.lastI2cAddress);
+}
+
+void test_rebind_from_cached_config_requires_fresh_auto_identification() {
+  FakeBus bus;
+  MB85RC::MB85RC dev;
+  Config automatic = make64TaConfig(bus);
+  automatic.expectedVariant = DeviceVariant::AUTO;
+  TEST_ASSERT_TRUE(dev.begin(automatic).ok());
+  const uint32_t before = busTraffic(bus);
+  TEST_ASSERT_TRUE(dev.bind(dev.getConfig()).ok());
+  TEST_ASSERT_EQUAL_UINT32(before, busTraffic(bus));
+  TEST_ASSERT_EQUAL_UINT32(0U, dev.capacityBytes());
+  DeviceId id;
+  TEST_ASSERT_TRUE(dev.readDeviceId(id).ok());
+  TEST_ASSERT_EQUAL_UINT32(cmd::MEMORY_SIZE_MB85RC64TA, dev.capacityBytes());
+  bus.specialErrorRemaining = 1;
+  TEST_ASSERT_TRUE(dev.begin(dev.getConfig()).is(Err::I2C_ERROR));
+  TEST_ASSERT_TRUE(dev.isInitialized());
+  assertSameConfig(automatic, dev.getConfig());
+  TEST_ASSERT_TRUE(dev.readDeviceId(id).ok());
+}
+
 void test_rebind_after_end_uses_new_nonowning_transport() {
   FakeBus first;
   FakeBus second;
@@ -5248,6 +5351,7 @@ void test_bind_while_transfer_active_preserves_job_and_transport() {
   uint8_t value = 0U;
   TEST_ASSERT_TRUE(dev.requestRead(0xA301U, 0x10U, &value, 1U).ok());
   TEST_ASSERT_TRUE(dev.bind(make64TaConfig(second)).is(Err::BUSY));
+  assertBusyDetail(dev.bind(dev.getConfig()), BusyDetail::TRANSFER_ACTIVE);
   uint8_t oversized[MAX_TRANSPORT_RX_BYTES + 1U]{};
   TEST_ASSERT_TRUE(dev.requestVerifiedWrite(0xA302U, 0U, oversized,
                                             sizeof(oversized)).is(Err::BUSY));
@@ -5258,6 +5362,8 @@ void test_bind_while_transfer_active_preserves_job_and_transport() {
   TEST_ASSERT_EQUAL_HEX8(0xA6U, value);
   TEST_ASSERT_EQUAL_UINT32(1U, first.readCalls);
   TEST_ASSERT_EQUAL_UINT32(0U, busTraffic(second));
+  assertBusyDetail(dev.begin(dev.getConfig()), BusyDetail::RESULT_PENDING);
+  TEST_ASSERT_EQUAL_UINT32(1U, busTraffic(first));
   TransferResult result;
   TEST_ASSERT_TRUE(dev.takeTransferResult(result).ok());
   TEST_ASSERT_EQUAL_UINT32(0xA301U, result.requestId);
@@ -6530,6 +6636,10 @@ int main() {
   RUN_TEST(test_disabled_offline_threshold_failure_stays_degraded);
   RUN_TEST(test_one_byte_address_variants_accept_two_byte_tx_capacity);
   RUN_TEST(test_begin_failure_retains_binding_for_later_identity_attempt);
+  RUN_TEST(test_bind_from_cached_config_matches_copy_without_io);
+  RUN_TEST(test_begin_from_cached_config_matches_copy_with_one_identity_read);
+  RUN_TEST(test_begin_from_cached_config_probes_no_id_variant_once);
+  RUN_TEST(test_rebind_from_cached_config_requires_fresh_auto_identification);
   RUN_TEST(test_rebind_after_end_uses_new_nonowning_transport);
   RUN_TEST(test_bind_while_transfer_active_preserves_job_and_transport);
   RUN_TEST(test_device_id_uses_special_transport_and_timeout_detail);

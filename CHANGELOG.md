@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve the address, callbacks and other settings when passing the driver's
+  own `getConfig()` reference to `bind()` or `begin()`.
 - Stop recompiling the Arduino framework on every PlatformIO build.
   `generate_version.py` now also runs as a `post:` script and adds the build
   time and commit to project sources only. Without the `post:` entry it warns

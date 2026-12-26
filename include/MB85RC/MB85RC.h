@@ -245,6 +245,7 @@ public:
   /// resets cached health, identity, mode flags, and current-address state;
   /// the application must supply an initialized bus and an awake device before
   /// subsequent I2C. Binding does not physically wake or reset the chip.
+  /// Both bind() and begin() accept this instance's getConfig() reference.
   /// @param config Configuration including terminal transport callbacks.
   /// @return Status::Ok() when the passive binding is valid; BUSY when a
   /// transfer is active or a terminal transfer result has not been consumed.

@@ -202,7 +202,6 @@ Status MB85RC::bind(const Config& config) {
   }
 
   _transfer = TransferJob{};
-  _config = Config{};
   _variant = nullptr;
   _deviceId = DeviceId{};
   _initialized = false;
@@ -219,6 +218,7 @@ Status MB85RC::bind(const Config& config) {
   _currentAddressKnown = false;
   _currentAddress = 0;
 
+  // The input can be our own getConfig() reference. Keep it intact until assignment.
   _config = config;
   _variant = explicitVariant;
 

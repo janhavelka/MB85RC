@@ -152,6 +152,8 @@ to the smaller core limit. For a two-byte-address variant and
 `maxTxBytes = 126`, `maxWriteDataBytes()` is 124, matching a 124-byte owner
 payload plus its two address bytes.
 
+You can reuse the current settings with `device.bind(device.getConfig())` or
+`device.begin(device.getConfig())`. Both reset the usual cached driver state.
 `Config::i2cUser`, `Config::timeUser`, and the state they reference must remain
 valid until `end()` or another accepted binding replaces the configuration.
 A rejected `bind()` preserves the previous binding. Compatibility `begin()`
