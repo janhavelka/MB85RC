@@ -16,11 +16,13 @@ The native Unity test binary passed all 186 tests with none ignored. It was buil
 
 ## 1. Sleep recovery gate can open one microsecond after wake
 
+**Medium severity.** With the clock hook enabled, the documented conservative deadline can open before the recovery interval expires. A caller that independently waits the full `sleepRecoveryUs()` avoids early access.
+
 [`src/MB85RC.cpp:484-490`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L484-L490) · [`src/MB85RC.cpp:2069-2093`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L2069-L2093) · [`include/MB85RC/MB85RC.h:421-429`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/MB85RC.h#L421-L429) · [`examples/espidf_basic/main/main.cpp:54-55`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/espidf_basic/main/main.cpp#L54-L55) · [`examples/espidf_basic/main/main.cpp:760-766`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/examples/espidf_basic/main/main.cpp#L760-L766) · [`include/MB85RC/CommandTable.h:64`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/CommandTable.h#L64) · [`include/MB85RC/CommandTable.h:201`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/CommandTable.h#L201)
 
 **Reproduction** Bind MB85RC64TA with a nowMs hook that truncates microseconds to milliseconds. Complete wake at 10999 us, then call tick and readByte at 11000 us. The native CLI also uses vTaskDelay(pdMS_TO_TICKS(1)), which evaluates to zero ticks under the ESP-IDF default 100 Hz tick rate.
 
-**Observed behavior** The core promises a conservative wake deadline but its rounded duration is added to a truncated timestamp. The probe returned OK, AWAKE and one read callback after only 1 us of a required 400 us recovery interval. The native example may immediately attempt recovery while still WAKING and report BUSY, or admit access before tREC has elapsed.
+**Observed behavior** The core promises a conservative wake deadline but its rounded duration is added to a truncated timestamp. The probe returned OK, AWAKE and one read callback after only 1 us of a required 400 us recovery interval. In the native example, a zero-tick wait does not guarantee tREC. Actual elapsed time also depends on status printing and scheduling. The API separately requires the application to observe `sleepRecoveryUs()`.
 
 **Recommended fix** Include the timestamp quantization margin in the wake deadline. Make the native CLI wait through the configured recovery interval and the core deadline before attempting recover. Use elapsed microsecond timing or an explicitly rounded scheduler wait.
 
@@ -28,17 +30,21 @@ The native Unity test binary passed all 186 tests with none ignored. It was buil
 
 ## 2. HIL runner passes commands that exceed their response timeout
 
+**Medium severity.** A host replay accepted a prompt at 120 ms against a 100 ms response limit. The problem affects the reliability of the test verdict.
+
 [`tools/hil_runner.py:771-778`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L771-L778) · [`tools/hil_runner.py:830-859`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L830-L859) · [`tools/hil_runner.py:867-891`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L867-L891) · [`tools/hil_runner.py:398-411`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/hil_runner.py#L398-L411) · [`tools/test_hil_runner.py:125-136`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/tools/test_hil_runner.py#L125-L136)
 
 **Reproduction** Use a 100 ms command timeout and a fake serial reader returning data at 40 ms intervals. Return a valid success response ending in a prompt on the third read at 120 ms.
 
-**Observed behavior** read_until_prompt checks time before the blocking read and accepts the late prompt without checking elapsed time. command assigns both completion flags from that prompt result, so the classifier returns PASS even when measured elapsed time is 120 ms against a 100 ms bound. Time spent writing the command is also excluded from the read deadline.
+**Observed behavior** read_until_prompt checks time before the blocking read and accepts the late prompt without checking elapsed time. command assigns both completion flags from that prompt result, so the classifier returns PASS even when measured elapsed time is 120 ms against a 100 ms bound.
 
-**Recommended fix** Compute one absolute command deadline before sending, cap reads and writes to the remaining budget, and assess completion time after each blocking operation. Preserve the observed prompt separately from the deadline verdict.
+**Recommended fix** Check the response deadline immediately after each read, and cap blocking reads to the time remaining. Preserve the observed prompt separately from the deadline verdict.
 
-**Regression test** Use a fake monotonic clock and fake serial reads/writes. Assert FAIL and completed_within_deadline false when a valid prompt arrives after the deadline, including an over-budget write followed by a prompt.
+**Regression test** Use a fake monotonic clock and fake serial reads. Assert FAIL and completed_within_deadline false when a valid prompt arrives after the deadline.
 
 ## 3. Rebinding from getConfig silently discards the transport
+
+**Medium severity.** The host recheck returned success with both callbacks cleared. Later addressed reads detect the missing callback and fail. Rebinding with a separate configuration copy avoids the alias.
 
 [`src/MB85RC.cpp:135-149`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L135-L149) · [`src/MB85RC.cpp:204-231`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/src/MB85RC.cpp#L204-L231) · [`include/MB85RC/MB85RC.h:335`](https://github.com/janhavelka/MB85RC/blob/cd95adaf59a9516689ed4b5e51c4497fe605f685/include/MB85RC/MB85RC.h#L335)
 
